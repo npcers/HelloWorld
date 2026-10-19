@@ -1,0 +1,7 @@
+out/
+*.p12
+*.pem
+*.der
+build/
+.gradle/
+local.properties

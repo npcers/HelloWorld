@@ -1,0 +1,92 @@
+name: 真实源码构建（备用，等拿到工程后用）
+
+# 这条 workflow 是给「拿到作者 Gradle 工程」以后用的。
+# 现在仓库里没有工程源码，所以默认不会触发（改为手动 + 需要工程存在）。
+on:
+  workflow_dispatch:
+    inputs:
+      module:
+        description: 'Gradle 模块名'
+        required: true
+        default: 'app'
+      task:
+        description: 'Gradle 任务'
+        required: true
+        default: 'assembleDebug'
+        type: choice
+        options: [assembleDebug, assembleRelease, bundleRelease]
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    outputs:
+      ok: ${{ steps.chk.outputs.ok }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: chk
+        run: |
+          if [ -f settings.gradle ] || [ -f settings.gradle.kts ]; then
+            echo "ok=yes" >> $GITHUB_OUTPUT
+          else
+            echo "ok=no" >> $GITHUB_OUTPUT
+            echo "::warning::仓库里还没有 Gradle 工程，跳过构建"
+          fi
+
+  build:
+    needs: guard
+    if: needs.guard.outputs.ok == 'yes'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 配置 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 配置 Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      # ubuntu-latest 已预装 Android SDK（ANDROID_HOME/ANDROID_SDK_ROOT 已设）
+      - name: 检查 Android SDK
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ls "$ANDROID_HOME/platforms" 2>/dev/null | tail -5
+          ls "$ANDROID_HOME/build-tools" 2>/dev/null | tail -5
+          sdkmanager --version 2>/dev/null || true
+
+      - name: 生成/注入 debug 签名（可选，用仓库 secret）
+        run: |
+          if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
+            echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > release.keystore
+            cat > keystore.properties <<EOF
+          storeFile=../release.keystore
+          storePassword=${{ secrets.KEYSTORE_PASSWORD }}
+          keyAlias=${{ secrets.KEY_ALIAS }}
+          keyPassword=${{ secrets.KEY_PASSWORD }}
+          EOF
+            echo "已注入自定义签名"
+          else
+            echo "未配置 secret，将使用 debug 签名"
+          fi
+
+      - name: 构建
+        run: |
+          gradle --no-daemon ${{ inputs.task }} \
+            -Pandroid.injected.signing.store.file= \
+            || gradle --no-daemon :${{ inputs.module }}:${{ inputs.task }}
+
+      - name: 列出产物
+        run: find . -name '*.apk' -o -name '*.aab' | grep -v '\.gradle' || true
+
+      - name: 上传 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-apk
+          path: |
+            **/build/outputs/apk/**/*.apk
+            **/build/outputs/bundle/**/*.aab
+          if-no-files-found: warn

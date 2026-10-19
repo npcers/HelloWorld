@@ -1,0 +1,106 @@
+name: 构建小猪猪 APK
+
+# 手机上也能用：在 GitHub App / 浏览器里点 "Run workflow"，填表即可出包
+on:
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: '应用名（必须是 3 个汉字，与原「小浣熊」同为 9 字节；默认小猪猪）'
+        required: true
+        default: '小猪猪'
+      upstream_site:
+        description: '新上游站点，留空=不改动。格式 https://example.com（主机名≤17字符）'
+        required: false
+        default: ''
+  push:
+    branches: [ main ]
+    paths:
+      - 'base/*.apk'
+      - 'tools/**'
+      - '.github/workflows/build.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 取出仓库
+        uses: actions/checkout@v4
+
+      - name: 确认基底 APK 存在
+        run: |
+          ls -la base/
+          APK=$(ls base/*.apk | head -1)
+          echo "使用基底包: $APK"
+          echo "BASE_APK=$APK" >> $GITHUB_ENV
+
+      - name: 安装打包工具（apksigner / zipalign）
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq apksigner zipalign
+          apksigner version
+          zipalign -h 2>&1 | head -1 || true
+
+      - name: 生成签名密钥并算出证书指纹
+        run: |
+          mkdir -p out
+          openssl req -x509 -newkey rsa:2048 \
+            -keyout out/key.pem -out out/cert.pem \
+            -days 10950 -nodes -sha256 \
+            -subj "/CN=Android Debug/O=Android/C=US"
+          openssl x509 -in out/cert.pem -outform DER -out out/cert.der
+          openssl pkcs12 -export -in out/cert.pem -inkey out/key.pem \
+            -out out/ks.p12 -name signer -passout pass:android
+          HASH=$(sha256sum out/cert.der | cut -d' ' -f1)
+          echo "$HASH" > out/newhash.txt
+          echo "NEW_CERT_SHA256=$HASH" >> $GITHUB_ENV
+          echo "本次签名证书 SHA-256 = $HASH"
+          echo "（这个值会被写进 dex，用于通过 SignatureGuard 校验）"
+
+      - name: 打补丁（改名 / 换上游 / 同步证书哈希 / 重算 dex 完整性）
+        run: |
+          python3 tools/build_patched_apk.py \
+            "$BASE_APK" out/unsigned.apk "$NEW_CERT_SHA256" \
+            "${{ inputs.app_name || '小猪猪' }}" \
+            "${{ inputs.upstream_site }}"
+
+      - name: 对齐 + 签名
+        run: |
+          zipalign -f -p 4 out/unsigned.apk out/aligned.apk
+          apksigner sign \
+            --ks out/ks.p12 --ks-pass pass:android --key-pass pass:android \
+            --ks-key-alias signer \
+            --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true \
+            --out out/xiaozhuzhu.apk out/aligned.apk
+
+      - name: 验证产物
+        run: |
+          echo "===== 签名 ====="
+          apksigner verify --verbose --print-certs out/xiaozhuzhu.apk
+          echo "===== 对齐 ====="
+          zipalign -c -p 4 out/xiaozhuzhu.apk && echo "zipalign OK"
+          echo "===== 条目 ====="
+          unzip -l out/xiaozhuzhu.apk | tail -3
+          echo "===== 校验 dex 完整性与改动落地 ====="
+          python3 tools/verify.py out/xiaozhuzhu.apk "$NEW_CERT_SHA256"
+          echo "===== 指纹 ====="
+          md5sum out/xiaozhuzhu.apk
+          sha256sum out/xiaozhuzhu.apk
+          ls -la out/xiaozhuzhu.apk
+
+      - name: 上传 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiaozhuzhu-apk
+          path: out/xiaozhuzhu.apk
+          if-no-files-found: error
+
+      - name: 同时把签名密钥一起上传（重装时签名必须一致）
+        uses: actions/upload-artifact@v4
+        with:
+          name: signing-keystore
+          path: |
+            out/ks.p12
+            out/cert.pem
+            out/newhash.txt
+          if-no-files-found: warn
+        continue-on-error: true
