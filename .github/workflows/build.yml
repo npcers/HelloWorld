@@ -12,6 +12,10 @@ on:
         description: '新上游站点，留空=不改动。格式 https://example.com（主机名≤17字符）'
         required: false
         default: ''
+      new_package:
+        description: '新包名（必须与原 dev.raccoon2api 同为 15 字符，如 dev.smallpigpig；改包名才能与旧版共存）'
+        required: false
+        default: 'dev.smallpigpig'
   push:
     branches: [ main ]
     paths:
@@ -56,12 +60,13 @@ jobs:
           echo "本次签名证书 SHA-256 = $HASH"
           echo "（这个值会被写进 dex，用于通过 SignatureGuard 校验）"
 
-      - name: 打补丁（改名 / 换上游 / 同步证书哈希 / 重算 dex 完整性）
+      - name: 打补丁（改名 / 换上游 / 改包名 / 同步证书哈希 / 重算 dex 完整性）
         run: |
           python3 tools/build_patched_apk.py \
             "$BASE_APK" out/unsigned.apk "$NEW_CERT_SHA256" \
             "${{ inputs.app_name || '小猪猪' }}" \
-            "${{ inputs.upstream_site }}"
+            "${{ inputs.upstream_site }}" \
+            "${{ inputs.new_package || 'dev.smallpigpig' }}"
 
       - name: 对齐 + 签名
         run: |
@@ -81,7 +86,9 @@ jobs:
           echo "===== 条目 ====="
           unzip -l out/xiaozhuzhu.apk | tail -3
           echo "===== 校验 dex 完整性与改动落地 ====="
-          python3 tools/verify.py out/xiaozhuzhu.apk "$NEW_CERT_SHA256"
+          python3 tools/verify.py out/xiaozhuzhu.apk "$NEW_CERT_SHA256" \
+            "${{ inputs.app_name || '小猪猪' }}" \
+            "${{ inputs.new_package || 'dev.smallpigpig' }}"
           echo "===== 指纹 ====="
           md5sum out/xiaozhuzhu.apk
           sha256sum out/xiaozhuzhu.apk

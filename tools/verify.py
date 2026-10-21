@@ -17,7 +17,7 @@ def u32(d, o):
     return struct.unpack_from('<I', d, o)[0]
 
 
-def main(apk, new_cert, app_name='小猪猪'):
+def main(apk, new_cert, app_name='小猪猪', new_pkg='dev.smallpigpig'):
     tmp = tempfile.mkdtemp()
     zipfile.ZipFile(apk).extractall(tmp)
     fails = []
@@ -26,6 +26,13 @@ def main(apk, new_cert, app_name='小猪猪'):
         print(('  ✅ ' if cond else '  ❌ ') + msg)
         if not cond:
             fails.append(msg)
+
+    print('【0】包名（共存关键）')
+    man = open(os.path.join(tmp, 'AndroidManifest.xml'), 'rb').read()
+    check(man.count('dev.raccoon2api'.encode('utf-16-le')) == 0,
+          'manifest 里不应再有旧包名 dev.raccoon2api')
+    check(man.count(new_pkg.encode('utf-16-le')) >= 3,
+          f'manifest 里应有新包名 {new_pkg}（package + 组件名）')
 
     print('【1】应用名')
     arsc = open(os.path.join(tmp, 'resources.arsc'), 'rb').read()
@@ -64,4 +71,6 @@ def main(apk, new_cert, app_name='小猪猪'):
 
 
 if __name__ == '__main__':
-    main(sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else '小猪猪')
+    main(sys.argv[1], sys.argv[2],
+         sys.argv[3] if len(sys.argv) > 3 else '小猪猪',
+         sys.argv[4] if len(sys.argv) > 4 else 'dev.smallpigpig')

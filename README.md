@@ -96,21 +96,52 @@ GET  {mainSite}/api/web/office/v3/setting_info
 GET  {mainSite}/api/web/points/v1/bills?paging.limit=20&paging.offset=0
 ```
 
-## 安装
+## 安装：与旧版共存（已默认开启）
 
-包名仍是 `dev.raccoon2api`，但**签名与原版不同** → 覆盖安装会失败，必须先卸载：
+**Android 靠「包名」区分 App，不是靠签名。** 所以：
+
+| 情况 | 结果 |
+|---|---|
+| 同包名 + 同签名 | 覆盖升级 ✅ |
+| 同包名 + **不同签名** | **必须先卸载旧版** ❌ |
+| **不同包名** | **两个共存** ✅（与签名无关） |
+
+→ **重新签名解决不了共存问题，只有改包名才行。**
+
+本流程默认把包名从 `dev.raccoon2api` 改成 **`dev.smallpigpig`**，所以：
 
 ```bash
-# 先备份已登录的账号（否则卸载会清掉 token）
-adb shell run-as dev.raccoon2api cat files/accounts.json > accounts.json.bak
-adb uninstall dev.raccoon2api
-adb install xiaozhuzhu.apk
+adb install xiaozhuzhu.apk        # 直接装，不用卸载小浣熊
 ```
 
-**注意**：本仓库的 workflow **每次运行都会生成新密钥**，所以：
-- 每次构建出的 APK 签名都不同 → 相互覆盖安装也会失败
-- 想固定签名，就把 `signing-keystore` artifact 里的 `ks.p12` 保存下来，
-  改用 `secrets` 注入（见 `build-from-source.yml` 里的示例）
+两个 App 各自独立，数据目录也独立：
+
+```
+小浣熊   → /data/data/dev.raccoon2api/
+小猪猪   → /data/data/dev.smallpigpig/
+```
+
+**账号不会自动迁移**（数据目录不同）。如需把小浣熊的账号搬过去：
+
+```bash
+adb shell run-as dev.raccoon2api cat files/accounts.json > accounts.json
+adb push accounts.json /data/local/tmp/
+adb shell run-as dev.smallpigpig sh -c 'mkdir -p files && cp /data/local/tmp/accounts.json files/accounts.json'
+```
+
+### 包名的长度约束
+
+改包名同样是**等长替换**，所以**新包名必须恰好 15 个字符**（原 `dev.raccoon2api` = 15）。
+默认 `dev.smallpigpig` = 15 ✅。填别的长度会在构建时明确报错。
+
+> `dev.xiaozhuzhu` 是 **14** 字符，不行。要补到 15，例如 `dev.xiaozhuzhu1`。
+
+### 每次构建的签名都不同
+
+workflow **每次运行都新生成密钥**，所以：
+- 不同次构建出的 APK 签名不同 → 互相覆盖安装也会失败（但包名相同，仍是「同一个 App」）
+- 想固定签名：把某次 `signing-keystore` artifact 里的 `ks.p12` 保存下来，
+  用 `secrets` 注入（见 `build-from-source.yml` 的示例）
 
 ## 验证（装上后照着看）
 
