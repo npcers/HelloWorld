@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 卡片轮廓：呼应产品“素材卡片”的主视觉 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M30,34 L78,34 A6,6 0 0 1 84,40 L84,74 A6,6 0 0 1 78,80 L30,80 A6,6 0 0 1 24,74 L24,40 A6,6 0 0 1 30,34 Z" />
+    <path
+        android:fillColor="#3D5AFE"
+        android:pathData="M30,44 L54,44 L54,72 L30,72 Z" />
+    <path
+        android:fillColor="#26A69A"
+        android:pathData="M58,54 L78,54 L78,72 L58,72 Z" />
+</vector>
