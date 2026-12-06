@@ -83,7 +83,8 @@ class MediaStoreScanner(
             MediaStore.MediaColumns.DISPLAY_NAME,
             MediaStore.MediaColumns.SIZE,
             MediaStore.MediaColumns.DATE_MODIFIED,
-            MediaStore.MediaColumns.MEDIA_TYPE,
+            // MEDIA_TYPE 只挂在 Files.FileColumns 上，MediaColumns 没有这个常量。
+            MediaStore.Files.FileColumns.MEDIA_TYPE,
             MediaStore.MediaColumns.WIDTH,
             MediaStore.MediaColumns.HEIGHT,
             MediaStore.MediaColumns.RELATIVE_PATH,
@@ -113,7 +114,7 @@ class MediaStoreScanner(
                 val nameCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
                 val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
                 val modCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_MODIFIED)
-                val typeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.MEDIA_TYPE)
+                val typeCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MEDIA_TYPE)
                 val widthCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.WIDTH)
                 val heightCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.HEIGHT)
 

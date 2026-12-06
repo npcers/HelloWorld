@@ -151,7 +151,7 @@ private fun Tile(
     Box(
         modifier = modifier
             .height(heightDp.dp)
-            .padding(gap / 2)
+            .padding((gap / 2).dp)
             .clip(RoundedCornerShape(6.dp))
             .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color(0xFF202020))
             .combinedClickable(
