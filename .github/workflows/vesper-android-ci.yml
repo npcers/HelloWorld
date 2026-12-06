@@ -33,12 +33,15 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: 释放沙箱内存限制（仓库里的 256m 是为 600MB 沙箱调的）
+      - name: 替换沙箱专用内存参数
         working-directory: vesper-android
         run: |
-          sed -i 's/-Xmx256m/-Xmx2g/' gradle.properties
-          sed -i 's/org.gradle.daemon=false/org.gradle.daemon=true/' gradle.properties
-          cat gradle.properties
+          # 仓库里的 256m/128m 是为 600MB 沙箱反推的，云端必须放开，
+          # 否则 dag 会在配置 AGP 时因 Metaspace 耗尽而"消失"（已实测）。
+          sed -i 's|^org.gradle.jvmargs=.*|org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8|' gradle.properties
+          sed -i 's/^org.gradle.daemon=false/org.gradle.daemon=true/' gradle.properties
+          sed -i 's/^org.gradle.workers.max=1/org.gradle.workers.max=4/' gradle.properties
+          grep -E 'jvmargs|daemon|workers' gradle.properties
 
       - name: 单元测试（210 用例）
         working-directory: vesper-android
