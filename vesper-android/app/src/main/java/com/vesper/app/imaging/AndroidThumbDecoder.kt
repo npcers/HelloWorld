@@ -149,20 +149,23 @@ class AndroidThumbDecoder(
 
     private fun decodeVideoFrame(request: ThumbRequest): Bitmap? {
         val uri = Uri.parse(request.sourcePath)
+        // 不用 `use {}`：MediaMetadataRetriever 的 close() 是 API 29 才有的，
+        // minSdk 26 的设备上会在运行时 NoSuchMethodError。显式 release() 才是安全写法。
+        val retriever = MediaMetadataRetriever()
         return runCatching {
-            MediaMetadataRetriever().use { retriever ->
-                retriever.setDataSource(context, uri)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                    retriever.getScaledFrameAtTime(
-                        0L,
-                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                        request.edge,
-                        request.edge,
-                    )
-                } else {
-                    retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                }
+            retriever.setDataSource(context, uri)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                retriever.getScaledFrameAtTime(
+                    0L,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    request.edge,
+                    request.edge,
+                )
+            } else {
+                retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
             }
+        }.also {
+            runCatching { retriever.release() }
         }.getOrNull()
     }
 

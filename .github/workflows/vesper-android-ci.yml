@@ -20,7 +20,14 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - uses: android-actions/setup-android@v3
+      - name: 安装 Android SDK 组件
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          echo "SDK_ROOT=$SDK_ROOT"
+          SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -1)
+          echo "sdkmanager=$SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
       - uses: gradle/actions/setup-gradle@v3
         with:
@@ -52,10 +59,12 @@ jobs:
           path: vesper-android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
-      - name: 上传测试报告
+      - name: 上传测试与编译报告
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: vesper-test-reports
-          path: vesper-android/*/build/reports/tests/**/*
+          name: vesper-reports
+          path: |
+            vesper-android/*/build/reports/tests/**/*
+            vesper-android/app/build/outputs/logs/**/*
           if-no-files-found: warn

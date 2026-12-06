@@ -86,6 +86,7 @@ fun GridScreen(
                         row.items.forEach { item ->
                             val entry = state.visible[item.index]
                             Tile(
+                                modifier = Modifier.weight(item.aspect.toFloat()),
                                 entry = entry,
                                 aspect = item.aspect,
                                 heightDp = height,
@@ -132,6 +133,7 @@ private fun StatusBar(state: GridState, refreshToken: Int) {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun Tile(
+    modifier: Modifier = Modifier,
     entry: AssetEntry,
     aspect: Double,
     heightDp: Double,
@@ -147,8 +149,7 @@ private fun Tile(
     val tileHeight = (heightDp - infoBar).coerceAtLeast(24.0)
 
     Box(
-        modifier = Modifier
-            .weight(aspect.toFloat())
+        modifier = modifier
             .height(heightDp.dp)
             .padding(gap / 2)
             .clip(RoundedCornerShape(6.dp))
