@@ -142,42 +142,26 @@ jobs:
             set -x
             ls -l app-debug.apk
             adb install -r app-debug.apk
-
-            # ① 首次启动：应弹出系统的照片/视频权限对话框
             adb shell am start -n com.vesper.app/.MainActivity
             sleep 8
             adb exec-out screencap -p > shots/01-first-launch.png
-
-            # ② 直接授权（等于用户在对话框点"允许"），关掉可能残留的对话框
             adb shell pm grant com.vesper.app android.permission.READ_MEDIA_IMAGES || true
             adb shell pm grant com.vesper.app android.permission.READ_MEDIA_VIDEO || true
             adb shell input keyevent KEYCODE_BACK || true
-
-            # ③ 往相册里塞 6 张测试图，并触发媒体扫描
-            for f in cam1 cam2 cam3 cam4 cam5 cam6; do
-              adb push pics/$f.png /sdcard/DCIM/Camera/$f.png || true
-              adb shell am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/DCIM/Camera/$f.png || true
-            done
+            for f in cam1 cam2 cam3 cam4 cam5 cam6; do adb push pics/$f.png /sdcard/DCIM/Camera/$f.png || true; adb shell am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/DCIM/Camera/$f.png || true; done
             adb shell content query --uri content://media/external/images/media --projection _id || true
-
-            # ④ 重启应用看首屏（有内容应出卡片，没内容应出空态引导）
             adb shell am force-stop com.vesper.app
             adb shell am start -n com.vesper.app/.MainActivity
             sleep 12
             adb exec-out screencap -p > shots/02-grid.png
             adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1 || true
             adb pull /sdcard/ui.xml shots/ui.xml || true
-
-            # ⑤ 展开右上角 ⋮ 菜单
             adb shell input tap 990 150 || true
             sleep 3
             adb exec-out screencap -p > shots/03-menu.png
-
-            # ⑥ 关闭菜单后再截一张，确认界面没被菜单状态污染
             adb shell input keyevent KEYCODE_BACK || true
             sleep 2
             adb exec-out screencap -p > shots/04-after-menu.png
-
             echo "--- shots ---"
             ls -l shots
 
