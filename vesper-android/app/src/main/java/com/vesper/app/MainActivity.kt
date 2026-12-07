@@ -1,25 +1,36 @@
 package com.vesper.app
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.core.content.ContextCompat
+import com.vesper.app.grid.AccessState
+import com.vesper.app.grid.GridActions
 import com.vesper.app.grid.GridScreen
+import com.vesper.app.grid.GridUiState
 import com.vesper.app.grid.ThumbStore
 import com.vesper.app.imaging.AndroidThumbDecoder
 import com.vesper.app.media.MediaPermissions
 import com.vesper.app.media.MediaStoreScanner
+import com.vesper.app.media.ScanRoots
 import com.vesper.core.layout.ThumbBuckets
 import com.vesper.core.layout.ThumbPurpose
 import com.vesper.core.model.ScanRequest
@@ -28,56 +39,94 @@ import com.vesper.data.thumbnail.ThumbRequest
 import com.vesper.data.thumbnail.ThumbnailScheduler
 import com.vesper.feature.grid.GridState
 import java.io.File
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 /**
- * 首屏接线：权限 → 扫描 → 合并 → 网格。
- *
- * ⚠️ 骨架代码：**未编译、未真机**。本机要验证的点在文件末尾。
+ * 首屏接线：权限 → 扫描 → 合并 → 网格，外加目录选择与操作栏。
  *
  * 线程模型故意用最笨的写法，让"哪段在哪个线程"一眼可见：
- *  - 扫描：单线程执行器；
+ *  - 扫描：单线程执行器（每次扫描换新会话，旧的直接 shutdownNow）；
  *  - 解码：`ThumbnailScheduler` 自己的 worker 循环（4 个），UI 不参与；
- *  - 状态更新：调度器回调 → main Handler → Compose state（`tick`）。
- * 生产应换成 `viewModelScope + callbackFlow`，语义不变。
+ *  - 状态更新：一律 post 到 main —— `GridState` 不是线程安全的，**必须在主线程改**。
+ *
+ * ⚠️ 上一版有两个已真机确认的缺陷，本版修复：
+ *  ① `startScan()` 从未调用 `state.begin(session)`，而 `ScanMerger.accept()` 在
+ *    `session == null` 时把批次当"过期会话"整批丢弃 → 无论扫到多少照片，恒显示 0 项；
+ *  ② 界面只有一行计数，没有 TopAppBar、没有菜单、没有空态引导。
  */
 class MainActivity : ComponentActivity() {
 
-    private val session = SessionId(1)
     private val state = GridState()
     private val scheduler = ThumbnailScheduler()
     private val main = Handler(Looper.getMainLooper())
-    private val scanExecutor = Executors.newSingleThreadExecutor()
+
+    private var sessionSeq = 0
+    private var scanExecutor: ExecutorService? = null
 
     private lateinit var scanner: MediaStoreScanner
     private lateinit var decoder: AndroidThumbDecoder
     private lateinit var thumbStore: ThumbStore
+    private lateinit var roots: ScanRoots
 
     /** 列表变化的信号：GridState 不是 Compose 状态，靠这个 int 触发重组。 */
     private var tick by mutableIntStateOf(0)
-
-    private var permissionHint by mutableStateOf<String?>(null)
+    private var ui by mutableStateOf(GridUiState())
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
-    ) { grants ->
-        if (grants.values.all { it }) {
-            permissionHint = null
-            startScan()
-        } else {
-            permissionHint = "需要媒体访问权限才能列出照片与视频"
+    ) { _ ->
+        val access = currentAccess()
+        ui = ui.copy(
+            access = access,
+            hint = if (access == AccessState.Denied) "系统拒绝了媒体权限，列表会是空的" else null,
+        )
+        if (access != AccessState.Denied) startScan() else tick++
+    }
+
+    private val folderLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { tree: Uri? ->
+        if (tree == null) return@registerForActivityResult
+
+        // 持久化授权失败（部分 provider 不支持）时**不要**记住这个树：
+        // 重启后读不了，表现出来就是"选了目录却永远是空的"。
+        val persisted = runCatching {
+            contentResolver.takePersistableUriPermission(
+                tree,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+        }.isSuccess
+
+        if (!persisted) {
+            ui = ui.copy(hint = "这个目录不允许长期授权，重启后需要重新选择")
         }
+        roots.add(tree.toString())
+        ui = ui.copy(folders = roots.labels())
+        startScan()
+    }
+
+    private val gridActions by lazy {
+        GridActions(
+            pickFolder = { folderLauncher.launch(null) },
+            useAllMedia = { useAllMedia() },
+            rescan = { startScan() },
+            requestPermission = { permissionLauncher.launch(MediaPermissions.required()) },
+            openSettings = { openAppSettings() },
+            stateChanged = { tick++ },
+        )
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        roots = ScanRoots(this)
         scanner = MediaStoreScanner(this)
         decoder = AndroidThumbDecoder(this, File(cacheDir, "thumbs"))
         thumbStore = ThumbStore(scheduler) { entry ->
             val edge = ThumbBuckets.forBox(
-                boxWidthDip = DEFAULT_CELL_SIZE,
-                boxHeightDip = DEFAULT_CELL_SIZE,
+                boxWidthDip = CELL_SIZE,
+                boxHeightDip = CELL_SIZE,
                 dpiScale = resources.displayMetrics.density.toDouble(),
                 sourceWidth = entry.pixelWidth ?: 1,
                 sourceHeight = entry.pixelHeight ?: 1,
@@ -96,32 +145,38 @@ class MainActivity : ComponentActivity() {
 
         startWorkers()
 
+        ui = ui.copy(access = currentAccess(), folders = roots.labels())
+
         setContent {
-            // 读取 tick 即订阅：扫描批次到达后自增，网格随之重组。
+            // 读取 tick 与 ui 即订阅：扫描批次到达 / 状态切换后自增或替换，界面随之重组。
             val refresh = tick
+            val snapshot = ui
 
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     GridScreen(
                         state = state,
                         thumbStore = thumbStore,
-                        cellSize = DEFAULT_CELL_SIZE,
+                        cellSize = CELL_SIZE,
                         refreshToken = refresh,
+                        ui = snapshot,
+                        actions = gridActions,
                         onOpen = { /* TODO(M4): 灯箱 */ },
                     )
-
-                    // 空态/引导交给 UI，扫描本身不抛给界面。
-                    permissionHint?.let { hint ->
-                        Text(text = hint, modifier = Modifier.fillMaxSize())
-                    }
                 }
             }
-        }
 
-        if (MediaPermissions.hasFullAccess(this)) {
-            startScan()
-        } else {
-            permissionLauncher.launch(MediaPermissions.required())
+            // 首帧之后再动权限/扫描：onCreate 里直接 launch 会在 Activity 尚未
+            // STARTED 时排队，行为依赖版本，放到 LaunchedEffect 里最稳。
+            LaunchedEffect(Unit) {
+                val access = currentAccess()
+                ui = ui.copy(access = access)
+                if (access == AccessState.Full || access == AccessState.Partial) {
+                    startScan()
+                } else {
+                    permissionLauncher.launch(MediaPermissions.required())
+                }
+            }
         }
     }
 
@@ -141,44 +196,106 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * 权限三态。**不要用 `isPartialAccess` 反推 Full**：Android 14 的"部分照片"会把
+     * READ_MEDIA_IMAGES 也算作 granted，`hasFullAccess` 会返回 true，两者互相矛盾。
+     */
+    private fun currentAccess(): AccessState {
+        if (MediaPermissions.hasFullAccess(this)) return AccessState.Full
+        val userSelected = Build.VERSION.SDK_INT >= 34 &&
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+            ) == PackageManager.PERMISSION_GRANTED
+        return if (userSelected) AccessState.Partial else AccessState.Denied
+    }
+
+    /**
+     * 开始一次扫描。
+     *
+     * 三条必须一起做的动作，缺一条就会出现"扫了但界面不动"：
+     *  ① 换新 `SessionId` —— 旧会话在途的批次会被 `ScanMerger` 当过期丢弃（这正是刷新语义）；
+     *  ② `state.begin(...)` —— **不 begin 就永远 0 项**（上一版的 bug 就在这里）；
+     *  ③ `state.rebuild()` —— begin 只清合并器，`visible` 还留着上一次的列表。
+     */
     private fun startScan() {
-        // 骨架先扫全部图片/视频（空前缀）；接 SAF 后这里会追加用户选的树。
+        scanExecutor?.shutdownNow()
+        val executor = Executors.newSingleThreadExecutor()
+        scanExecutor = executor
+
+        val session = SessionId(++sessionSeq)
+        state.begin(session, append = false)
+        state.rebuild()
+        tick++
+
+        val selected = roots.uris()
+        // 选了目录就只扫目录：同时扫"全部媒体"会和 SAF 树里的同一批文件重复，
+        // 而替换模式（append=false）**不去重**，列表里会出现两份。
+        val scanRoots = if (selected.isEmpty()) listOf("") else selected
+
+        ui = ui.copy(scanning = true, hint = null, folders = roots.labels())
+
         val request = ScanRequest(
             session = session,
-            roots = listOf(""),
+            roots = scanRoots,
             recurseSubdirectories = true,
             includeNonMedia = false,
         )
 
-        scanExecutor.execute {
-            scanner.scan(request) { batch ->
-                main.post {
-                    if (state.acceptBatch(batch)) {
-                        tick++
+        executor.execute {
+            val result = runCatching {
+                scanner.scan(request) { batch ->
+                    val isFinal = batch.isFinal
+                    main.post {
+                        val changed = state.acceptBatch(batch)
+                        if (isFinal) {
+                            val empty = state.totalCount == 0
+                            ui = ui.copy(scanning = false)
+                            if (empty && ui.access == AccessState.Full) {
+                                ui = ui.copy(hint = "没有找到照片或视频")
+                            }
+                            tick++
+                        } else if (changed) {
+                            tick++
+                        }
                     }
+                    true
                 }
-                true
+            }
+
+            result.exceptionOrNull()?.let { error ->
+                main.post {
+                    ui = ui.copy(
+                        scanning = false,
+                        hint = "扫描失败：${error.message ?: error.javaClass.simpleName}",
+                    )
+                    tick++
+                }
             }
         }
     }
 
+    private fun useAllMedia() {
+        roots.clear()
+        ui = ui.copy(folders = emptyList())
+        startScan()
+    }
+
+    private fun openAppSettings() {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", packageName, null),
+        )
+        runCatching { startActivity(intent) }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
-        scanExecutor.shutdownNow()
+        scanExecutor?.shutdownNow()
         thumbStore.clear()
     }
 
     private companion object {
-        const val DEFAULT_CELL_SIZE = 170.0
+        const val CELL_SIZE = 170.0
     }
-
-    // ⚠️ 本机需验证：
-    // 1) 权限通过后首屏是否出现卡片；若一直"已载入 0 项"，先看 `MediaPermissions.hasFullAccess`
-    //    与 `MediaStoreScanner` 的 RELATIVE_PATH 过滤（空串时应不过滤）。
-    // 2) 4 个 worker 用 `Thread.sleep` 轮询 drain，空闲时各唤醒一次/16ms——生产要换成阻塞队列，
-    //    否则待机耗电会难看。
-    // 3) 权限被拒只有一行文字，没有"去设置"入口。
-    // 4) 扫描根写死空串，没有目录选择、没有持久化 SAF 授权（重启后树 URI 会失效）。
-    // 5) 退出时只 shutdownNow 扫描线程，worker 线程靠 interrupt 退出——本骨架没有显式 stop，
-    //    进程被杀时才回收。
 }

@@ -20,12 +20,14 @@ import java.io.FileOutputStream
 /**
  * 平台解码器：图片走 `ImageDecoder`（API 28+）/ `BitmapFactory` 回退，视频走 `MediaMetadataRetriever`。
  *
- * ⚠️ 骨架代码：**未编译、未真机**。本机要验证的点在文件末尾。
- *
  * 三条与纯逻辑层的分工：
  *  - 调度（并发/预算/合并/放弃）全在 `ThumbnailScheduler`，本类只实现"给一张请求，出一张图"；
  *  - 档位由 `ThumbBuckets` 决定，本类只按 `request.edge` 缩，**不做自己的尺寸策略**；
  *  - 缓存键由 `ThumbKey` 生成，本类只用 `request.cacheKey` 当文件名，**绝不自拼**。
+ *
+ * ⚠️ 已修的真机问题：媒体类型判定原来只看扩展名，而 MediaStore/SAF 给的路径是
+ * `content://media/external/file/12345` 这种**没有扩展名**的 URI，于是视频全被判成 Unknown、
+ * 走进图片解码器、每次失败显示"无预览"。现在 content:// 一律先问 MIME。
  */
 class AndroidThumbDecoder(
     private val context: Context,
@@ -42,7 +44,7 @@ class AndroidThumbDecoder(
             return ThumbResult(request, ThumbStatus.SUCCESS, cached)
         }
 
-        val kind = MediaTypes.classify(request.sourcePath)
+        val kind = kindOf(request.sourcePath)
         val bitmap = when (kind) {
             MediaKind.Video -> decodeVideoFrame(request)
             else -> decodeImage(request)
@@ -60,6 +62,27 @@ class AndroidThumbDecoder(
         runCatching { writeToDisk(request, bitmap) }
 
         return ThumbResult(request, ThumbStatus.SUCCESS, image)
+    }
+
+    /**
+     * 判断媒体类型。
+     *
+     * `content://` 路径没有扩展名：`content://media/external/file/12345`、
+     * `content://com.android.externalstorage.documents/document/primary%3ADCIM%2F1.mp4`
+     * （后者虽然有 %2F1.mp4，但 `classify` 只看最后一段里的 `.`，解码后不可靠）。
+     * 所以 content:// 先问 `ContentResolver.getType`，拿不到再退回扩展名。
+     */
+    private fun kindOf(path: String): MediaKind {
+        val uri = Uri.parse(path)
+        if (uri.scheme == "content") {
+            val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+            when {
+                mime == null -> Unit
+                mime.startsWith("video/") -> return MediaKind.Video
+                mime.startsWith("image/") -> return MediaKind.Image
+            }
+        }
+        return MediaTypes.classify(path)
     }
 
     /** 磁盘命中：只读一次，失败就当没有（损坏的缓存不该让卡片变灰）。 */
@@ -180,9 +203,9 @@ class AndroidThumbDecoder(
         return sample
     }
 
-    // ⚠️ 本机需验证：
+    // ⚠️ 仍需真机验证：
     // 1) ImageDecoder 对 HEIC/AVIF 的 targetSize 是否保留 EXIF 方向（竖拍照片的方向）；
     // 2) `getScaledFrameAtTime` 对旋转视频（ROTATION_90）是否已自动转正；
     // 3) `allocationByteCount` 与账本预算的对应关系（软件位图是否按 ARGB_8888 计）；
-    // 4) 缓存目录在 `cacheDir` 被系统清理后能否自愈（本骨架每次 decode 都会 mkdirs）。
+    // 4) 缓存目录在 `cacheDir` 被系统清理后能否自愈（每次 decode 都会 mkdirs）。
 }
