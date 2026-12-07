@@ -23,9 +23,7 @@ jobs:
       - name: 安装 Android SDK 组件
         run: |
           SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-          echo "SDK_ROOT=$SDK_ROOT"
           SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -1)
-          echo "sdkmanager=$SDKMANAGER"
           yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
           "$SDKMANAGER" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
@@ -36,8 +34,6 @@ jobs:
       - name: 替换沙箱专用内存参数
         working-directory: vesper-android
         run: |
-          # 仓库里的 256m/128m 是为 600MB 沙箱反推的，云端必须放开，
-          # 否则 dag 会在配置 AGP 时因 Metaspace 耗尽而"消失"（已实测）。
           sed -i 's|^org.gradle.jvmargs=.*|org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8|' gradle.properties
           sed -i 's/^org.gradle.daemon=false/org.gradle.daemon=true/' gradle.properties
           sed -i 's/^org.gradle.workers.max=1/org.gradle.workers.max=4/' gradle.properties
@@ -70,4 +66,125 @@ jobs:
           path: |
             vesper-android/*/build/reports/tests/**/*
             vesper-android/app/build/outputs/logs/**/*
+          if-no-files-found: warn
+
+  screenshots:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: 取回刚构建的 APK
+        uses: actions/download-artifact@v4
+        with:
+          name: vesper-debug-apk
+
+      - name: 启用 KVM（模拟器需要硬件加速）
+        run: |
+          ls -l /dev/kvm || true
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo chmod 666 /dev/kvm || true
+
+      - name: 生成测试图片（只用标准库，不额外装东西）
+        run: |
+          mkdir -p pics shots
+          python3 - <<'PY'
+          import struct
+          import zlib
+
+
+          def png(path, width, height, color):
+              row = bytes(color) * width
+              raw = (b"\x00" + row) * height
+
+              def chunk(tag, data):
+                  return (
+                      struct.pack(">I", len(data))
+                      + tag
+                      + data
+                      + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+                  )
+
+              ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+              payload = (
+                  b"\x89PNG\r\n\x1a\n"
+                  + chunk(b"IHDR", ihdr)
+                  + chunk(b"IDAT", zlib.compress(raw, 6))
+                  + chunk(b"IEND", b"")
+              )
+              open(path, "wb").write(payload)
+
+
+          specs = [
+              ("cam1.png", 800, 600, (214, 74, 74)),
+              ("cam2.png", 600, 800, (74, 150, 214)),
+              ("cam3.png", 800, 800, (110, 190, 110)),
+              ("cam4.png", 1200, 500, (240, 176, 60)),
+              ("cam5.png", 500, 900, (150, 110, 210)),
+              ("cam6.png", 900, 600, (60, 180, 190)),
+          ]
+          for name, w, h, color in specs:
+              png("pics/" + name, w, h, color)
+          print("generated", len(specs), "images")
+          PY
+
+      - name: 在模拟器里安装、运行并截图
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 33
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: |
+            set -x
+            ls -l app-debug.apk
+            adb install -r app-debug.apk
+
+            # ① 首次启动：应弹出系统的照片/视频权限对话框
+            adb shell am start -n com.vesper.app/.MainActivity
+            sleep 8
+            adb exec-out screencap -p > shots/01-first-launch.png
+
+            # ② 直接授权（等于用户在对话框点"允许"），关掉可能残留的对话框
+            adb shell pm grant com.vesper.app android.permission.READ_MEDIA_IMAGES || true
+            adb shell pm grant com.vesper.app android.permission.READ_MEDIA_VIDEO || true
+            adb shell input keyevent KEYCODE_BACK || true
+
+            # ③ 往相册里塞 6 张测试图，并触发媒体扫描
+            for f in cam1 cam2 cam3 cam4 cam5 cam6; do
+              adb push pics/$f.png /sdcard/DCIM/Camera/$f.png || true
+              adb shell am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/DCIM/Camera/$f.png || true
+            done
+            adb shell content query --uri content://media/external/images/media --projection _id || true
+
+            # ④ 重启应用看首屏（有内容应出卡片，没内容应出空态引导）
+            adb shell am force-stop com.vesper.app
+            adb shell am start -n com.vesper.app/.MainActivity
+            sleep 12
+            adb exec-out screencap -p > shots/02-grid.png
+            adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1 || true
+            adb pull /sdcard/ui.xml shots/ui.xml || true
+
+            # ⑤ 展开右上角 ⋮ 菜单
+            adb shell input tap 990 150 || true
+            sleep 3
+            adb exec-out screencap -p > shots/03-menu.png
+
+            # ⑥ 关闭菜单后再截一张，确认界面没被菜单状态污染
+            adb shell input keyevent KEYCODE_BACK || true
+            sleep 2
+            adb exec-out screencap -p > shots/04-after-menu.png
+
+            echo "--- shots ---"
+            ls -l shots
+
+      - name: 上传截图
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vesper-screenshots
+          path: shots/**
           if-no-files-found: warn
