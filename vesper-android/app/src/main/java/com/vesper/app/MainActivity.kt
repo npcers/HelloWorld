@@ -61,7 +61,8 @@ class MainActivity : ComponentActivity() {
     private val scheduler = ThumbnailScheduler()
     private val main = Handler(Looper.getMainLooper())
 
-    private var sessionSeq = 0
+    /** 会话号。**必须是 Long**：`SessionId` 的构造参数是 Long，`Int` 变量不能隐式提升。 */
+    private var sessionSeq = 0L
     private var scanExecutor: ExecutorService? = null
 
     private lateinit var scanner: MediaStoreScanner
