@@ -143,26 +143,24 @@ jobs:
             adb install -r app-debug.apk
             adb shell mkdir -p /sdcard/DCIM/Camera || true
             for f in cam1 cam2 cam3 cam4 cam5 cam6; do adb push pics/$f.png /sdcard/DCIM/Camera/$f.png; done
-            adb shell content query --uri content://media/external/images/media --projection _id || true
             for f in cam1 cam2 cam3 cam4 cam5 cam6; do adb shell content insert --uri content://media/external/images/media --bind _display_name:s:$f.png --bind mime_type:s:image/png --bind _data:s:/sdcard/DCIM/Camera/$f.png --bind relative_path:s:DCIM/Camera/ || true; done
             sleep 3
             adb shell content query --uri content://media/external/images/media --projection _id || true
             adb shell am start -n com.vesper.app/.MainActivity
             sleep 8
             adb exec-out screencap -p > shots/01-first-launch.png
-            adb shell pm grant com.vesper.app android.permission.READ_MEDIA_IMAGES
-            adb shell pm grant com.vesper.app android.permission.READ_MEDIA_VIDEO
-            adb shell dumpsys package com.vesper.app | grep -i "READ_MEDIA" | head -5 || true
-            adb shell input keyevent KEYCODE_BACK || true
-            adb reboot || true
-            adb wait-for-device || true
-            adb shell 'while [ "$(getprop sys.boot_completed)" != "1" ]; do sleep 2; done' || true
-            sleep 10
-            adb shell content query --uri content://media/external/images/media --projection _id || true
+            adb shell input tap 540 1094 || true
+            sleep 5
+            adb shell uiautomator dump /sdcard/u1.xml > /dev/null 2>&1; adb shell cat /sdcard/u1.xml | grep -q "on this device" && adb shell input tap 540 1215 || echo dialog-closed
+            sleep 6
+            adb shell pm grant com.vesper.app android.permission.READ_MEDIA_IMAGES || true
+            adb shell pm grant com.vesper.app android.permission.READ_MEDIA_VIDEO || true
+            adb shell dumpsys package com.vesper.app | grep -i "READ_MEDIA" | tail -4 || true
+            adb shell am force-stop com.vesper.app
             adb shell am start -n com.vesper.app/.MainActivity
-            sleep 14
+            sleep 16
             adb exec-out screencap -p > shots/02-grid.png
-            adb shell uiautomator dump /dev/tty 2>/dev/null | head -c 4000 || true
+            adb shell uiautomator dump /dev/tty 2>/dev/null | head -c 3000 || true
             adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1 || true
             adb pull /sdcard/ui.xml shots/ui.xml || true
             adb shell input tap 1000 186 || true
