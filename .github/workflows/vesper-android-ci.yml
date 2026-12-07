@@ -86,7 +86,7 @@ jobs:
           sudo udevadm trigger --name-match=kvm
           sudo chmod 666 /dev/kvm || true
 
-      - name: 生成测试图片（只用标准库，不额外装东西）
+      - name: 生成测试图片（只用标准库）
         run: |
           mkdir -p pics shots
           python3 - <<'PY'
@@ -140,7 +140,6 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: |
             set -x
-            ls -l app-debug.apk
             adb install -r app-debug.apk
             adb shell am start -n com.vesper.app/.MainActivity
             sleep 8
@@ -148,20 +147,28 @@ jobs:
             adb shell pm grant com.vesper.app android.permission.READ_MEDIA_IMAGES || true
             adb shell pm grant com.vesper.app android.permission.READ_MEDIA_VIDEO || true
             adb shell input keyevent KEYCODE_BACK || true
-            for f in cam1 cam2 cam3 cam4 cam5 cam6; do adb push pics/$f.png /sdcard/DCIM/Camera/$f.png || true; adb shell am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/DCIM/Camera/$f.png || true; done
-            adb shell content query --uri content://media/external/images/media --projection _id || true
+            adb shell mkdir -p /sdcard/DCIM/Camera || true
+            for f in cam1 cam2 cam3 cam4 cam5 cam6; do adb push pics/$f.png /sdcard/DCIM/Camera/$f.png || true; done
+            adb shell am broadcast -a android.intent.action.MEDIA_MOUNTED -d file:///sdcard || true
+            sleep 4
+            adb shell content query --uri content://media/external/images/media --projection _id,_display_name || true
+            for f in cam1 cam2 cam3 cam4 cam5 cam6; do adb shell content insert --uri content://media/external/images/media --bind _display_name:s:$f.png --bind mime_type:s:image/png --bind _data:s:/sdcard/DCIM/Camera/$f.png --bind relative_path:s:DCIM/Camera/ || true; done
+            sleep 3
+            adb shell content query --uri content://media/external/images/media --projection _id,_display_name || true
+            adb reboot || true
+            adb wait-for-device || true
+            adb shell 'while [ "$(getprop sys.boot_completed)" != "1" ]; do sleep 2; done' || true
+            sleep 6
+            adb shell content query --uri content://media/external/images/media --projection _id,_display_name || true
             adb shell am force-stop com.vesper.app
             adb shell am start -n com.vesper.app/.MainActivity
-            sleep 12
+            sleep 14
             adb exec-out screencap -p > shots/02-grid.png
             adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1 || true
             adb pull /sdcard/ui.xml shots/ui.xml || true
-            adb shell input tap 990 150 || true
+            adb shell input tap 1000 186 || true
             sleep 3
             adb exec-out screencap -p > shots/03-menu.png
-            adb shell input keyevent KEYCODE_BACK || true
-            sleep 2
-            adb exec-out screencap -p > shots/04-after-menu.png
             echo "--- shots ---"
             ls -l shots
 
