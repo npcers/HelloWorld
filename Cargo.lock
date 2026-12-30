@@ -995,9 +995,14 @@ name = "fsc-android"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "fsc-baidu",
  "fsc-browse",
  "fsc-core",
+ "fsc-lanzou",
  "fsc-plugin",
+ "fsc-quark",
+ "fsc-space",
+ "fsc-tianyi",
  "fsc-webdav",
  "jni",
  "serde",
@@ -1093,6 +1098,15 @@ dependencies = [
  "serde_json",
  "sha1",
  "ureq",
+]
+
+[[package]]
+name = "fsc-space"
+version = "0.1.0"
+dependencies = [
+ "fsc-browse",
+ "fsc-core",
+ "fsc-plugin",
 ]
 
 [[package]]

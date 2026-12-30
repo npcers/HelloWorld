@@ -11,6 +11,7 @@ members = [
     "crates/baidu",
     "crates/browse",
     "crates/android",
+    "crates/space",
     "src-tauri",
 ]
 

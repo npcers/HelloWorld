@@ -217,6 +217,16 @@ impl Session {
             size: f.size,
         })
     }
+
+    /// 解密导出到本机文件（明文只进指定的目标文件，由 Kotlin 侧复制到用户可见目录后清理）。
+    pub fn export_file(&mut self, key: &str, dest: &str) -> Result<(), String> {
+        let file = self.browser.open(key)?;
+        let out = std::fs::File::create(dest).map_err(|e| format!("创建导出文件失败：{e}"))?;
+        let mut writer = std::io::BufWriter::new(out);
+        file.decrypt_to(&mut writer).map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| format!("写入导出文件失败：{e}"))?;
+        Ok(())
+    }
 }
 
 // ───────── 渠道 / 账号 / 会话管理 ─────────
@@ -282,6 +292,8 @@ struct State {
     next_session: i64,
     /// 登录中的 Backend（auth 状态机），连接成功后移入会话。
     pending: HashMap<String, Box<dyn Backend>>,
+    /// 会话对应的已连接 Backend（写操作/导出重命名删除上传用）。
+    backends: HashMap<i64, Arc<dyn Backend>>,
     accounts: Vec<Account>,
 }
 
@@ -353,7 +365,7 @@ impl State {
         let work_dir = ensure_work_dir(&*backend)?;
         drop(work_dir);
         let backend_arc: Arc<dyn Backend> = Arc::from(backend);
-        let session = Session::from_backend(backend_arc)?;
+        let session = Session::from_backend(backend_arc.clone())?;
 
         // 同 url 的旧会话先移除
         let stale: Vec<i64> = self
@@ -367,6 +379,7 @@ impl State {
             self.session_urls.remove(&id);
             self.session_labels.remove(&id);
             self.session_channels.remove(&id);
+            self.backends.remove(&id);
         }
 
         let sid = self.next_session;
@@ -391,6 +404,7 @@ impl State {
         }
         let label = account_label(&account);
         self.sessions.insert(sid, session);
+        self.backends.insert(sid, backend_arc);
         self.session_urls.insert(sid, url.to_string());
         self.session_labels.insert(sid, label.clone());
         self.session_channels.insert(sid, channel.to_string());
@@ -422,6 +436,28 @@ fn account_label(a: &Account) -> String {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+fn op_dir(dir: &str) -> String {
+    let t = dir.trim();
+    if t.is_empty() || t == "/" {
+        default_work_dir()
+    } else {
+        t.to_string()
+    }
+}
+
+fn space_of(state: &State, sid: i64) -> Result<fsc_space::Space, String> {
+    let backend = state
+        .backends
+        .get(&sid)
+        .cloned()
+        .ok_or_else(|| "网盘空间已断开".to_string())?;
+    Ok(fsc_space::Space::new(
+        backend,
+        fsc_core::builtin_root_key(),
+        &default_work_dir(),
+    ))
+}
 
 fn with_state<T>(f: impl FnOnce(&mut State) -> Result<T, String>) -> Result<T, String> {
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -479,6 +515,7 @@ fn handle_api(method: &str, params: Value) -> Result<Value, String> {
                     session_channels: HashMap::new(),
                     next_session: 1,
                     pending: HashMap::new(),
+                    backends: HashMap::new(),
                     accounts,
                 });
             }
@@ -574,6 +611,7 @@ fn handle_api(method: &str, params: Value) -> Result<Value, String> {
                         state.session_urls.remove(&id);
                         state.session_labels.remove(&id);
                         state.session_channels.remove(&id);
+                        state.backends.remove(&id);
                     }
                 }
                 if let Some(id) = sid {
@@ -581,9 +619,62 @@ fn handle_api(method: &str, params: Value) -> Result<Value, String> {
                     state.session_urls.remove(&id);
                     state.session_labels.remove(&id);
                     state.session_channels.remove(&id);
+                    state.backends.remove(&id);
                 }
                 Ok(json!({ "ok": true }))
             })
+        }
+        "mkdir" => {
+            let sid = params.get("session").and_then(Value::as_i64).ok_or("缺少 session")?;
+            let parent = op_dir(params.get("parent").and_then(Value::as_str).unwrap_or("/"));
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            with_state(|state| {
+                let sp = space_of(state, sid)?;
+                let e = sp.create_dir(&parent, &name)?;
+                Ok(json!({ "name": e.name }))
+            })
+        }
+        "rename" => {
+            let sid = params.get("session").and_then(Value::as_i64).ok_or("缺少 session")?;
+            let key = params.get("key").and_then(Value::as_str).ok_or("缺少 key")?.to_string();
+            let new_name = params.get("new_name").and_then(Value::as_str).unwrap_or("").to_string();
+            with_state(|state| {
+                let sp = space_of(state, sid)?;
+                let msg = sp.rename(&key, &new_name)?;
+                Ok(json!({ "message": msg }))
+            })
+        }
+        "delete" => {
+            let sid = params.get("session").and_then(Value::as_i64).ok_or("缺少 session")?;
+            let keys: Vec<String> = params
+                .get("keys")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            with_state(|state| {
+                let sp = space_of(state, sid)?;
+                let msg = sp.delete(&keys)?;
+                Ok(json!({ "message": msg }))
+            })
+        }
+        "upload" => {
+            let sid = params.get("session").and_then(Value::as_i64).ok_or("缺少 session")?;
+            let dir = op_dir(params.get("dir").and_then(Value::as_str).unwrap_or("/"));
+            let local_path = params.get("localPath").and_then(Value::as_str).ok_or("缺少本地路径")?.to_string();
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            let mime = params.get("mime").and_then(Value::as_str).unwrap_or("").to_string();
+            with_state(|state| {
+                let sp = space_of(state, sid)?;
+                let e = sp.upload_encrypt(&dir, &local_path, &name, &mime)?;
+                Ok(json!({ "name": e.name, "size": e.size }))
+            })
+        }
+        "export" => {
+            let sid = params.get("session").and_then(Value::as_i64).ok_or("缺少 session")?;
+            let key = params.get("key").and_then(Value::as_str).ok_or("缺少 key")?.to_string();
+            let dest = params.get("dest").and_then(Value::as_str).ok_or("缺少导出路径")?.to_string();
+            with_session(sid, |s| s.export_file(&key, &dest))?;
+            Ok(json!({ "ok": true }))
         }
         "list" => {
             let sid = params.get("session").and_then(Value::as_i64).ok_or("缺少 session")?;

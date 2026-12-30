@@ -2,11 +2,14 @@
 
 package com.fsc.android
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.os.Bundle
+import android.os.Environment
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -94,6 +97,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -243,6 +247,27 @@ fun fmtSize(n: Long): String {
 fun fmtTime(sec: Long): String {
     if (sec <= 0) return "—"
     return SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(sec * 1000))
+}
+
+fun queryDisplayName(ctx: Context, uri: Uri): String? =
+    runCatching {
+        ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+    }.getOrNull()
+
+fun uniqueDest(dir: File, name: String): File {
+    var f = File(dir, name)
+    if (!f.exists()) return f
+    val dot = name.lastIndexOf('.')
+    val stem = if (dot > 0) name.substring(0, dot) else name
+    val ext = if (dot > 0) name.substring(dot) else ""
+    var i = 2
+    while (f.exists()) {
+        f = File(dir, "$stem（$i）$ext")
+        i++
+    }
+    return f
 }
 
 fun paletteFor(key: String): List<Color> {
@@ -911,6 +936,84 @@ fun BrowseScreen(
     var rangeMode by remember { mutableStateOf(false) }
     var anchorIndex by remember { mutableIntStateOf(-1) }
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var busy by remember { mutableStateOf(false) }
+    var busyText by remember { mutableStateOf("") }
+    var dialog by remember { mutableStateOf("") }
+    var nameInput by remember { mutableStateOf("") }
+    var renameTarget by remember { mutableStateOf<Item?>(null) }
+    val scope = rememberCoroutineScope()
+    val pickLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            scope.launch {
+                busy = true
+                busyText = "正在读取文件…"
+                val tmp = File(ctx.cacheDir, "fsc-upload-${System.currentTimeMillis()}.tmp")
+                try {
+                    val name = queryDisplayName(ctx, uri) ?: "file_${System.currentTimeMillis()}"
+                    val mime = ctx.contentResolver.getType(uri) ?: ""
+                    withContext(Dispatchers.IO) {
+                        val input = ctx.contentResolver.openInputStream(uri) ?: throw RuntimeException("无法读取所选文件")
+                        input.use { i -> tmp.outputStream().use { o -> i.copyTo(o) } }
+                    }
+                    busyText = "正在加密上传：$name …"
+                    withContext(Dispatchers.IO) {
+                        Native.data(
+                            "upload",
+                            JSONObject()
+                                .put("session", sessionId)
+                                .put("dir", path)
+                                .put("localPath", tmp.absolutePath)
+                                .put("name", name)
+                                .put("mime", mime),
+                        )
+                    }
+                    reloadTick++
+                    toast(ctx, "已上传：$name")
+                } catch (e: Throwable) {
+                    toast(ctx, "上传失败：${e.message}")
+                } finally {
+                    runCatching { tmp.delete() }
+                    busy = false
+                }
+            }
+        }
+    }
+
+    fun exportSelected() {
+        val targets = visible.filter { selected.contains(it.key) }
+        if (targets.isEmpty()) return
+        scope.launch {
+            busy = true
+            busyText = "正在解密导出…"
+            try {
+                val dir = File(ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "").apply { mkdirs() }
+                var okCount = 0
+                for (item in targets) {
+                    if (item.isDir) {
+                        toast(ctx, "暂不支持导出目录：${item.name}（Phase C 后续）")
+                        continue
+                    }
+                    val dest = uniqueDest(dir, item.name)
+                    withContext(Dispatchers.IO) {
+                        Native.data(
+                            "export",
+                            JSONObject().put("session", sessionId).put("key", item.key).put("dest", dest.absolutePath),
+                        )
+                    }
+                    okCount++
+                }
+                if (okCount > 0) toast(ctx, "已导出 $okCount 个文件到：${dir.absolutePath}")
+                selecting = false
+                rangeMode = false
+                anchorIndex = -1
+                selected = emptySet()
+            } catch (e: Throwable) {
+                toast(ctx, "导出失败：${e.message}")
+            } finally {
+                busy = false
+            }
+        }
+    }
 
     fun resetSelection() {
         selecting = false
@@ -1010,6 +1113,9 @@ fun BrowseScreen(
             Column(Modifier.weight(1f)) {
                 T(label, color = INK, size = 12.sp, weight = FontWeight.Bold, maxLines = 1)
                 T(trail.joinToString(" / ") { it.second }, color = FAINT, size = 9.sp, mono = true, maxLines = 1)
+            }
+            Box(Modifier.size(36.dp).clickable { dialog = "add" }, contentAlignment = Alignment.Center) {
+                T("＋", color = CYAN, size = 20.sp)
             }
             Box(Modifier.size(36.dp).clickable { reloadTick++ }, contentAlignment = Alignment.Center) {
                 T("⟳", color = if (loading) CYAN else SOFT, size = 16.sp)
@@ -1136,13 +1242,137 @@ fun BrowseScreen(
                     T(if (rangeMode) "多选（范围）" else "单选（点选）", color = CYAN, size = 9.sp, mono = true)
                     T("${selected.size} 项 · ${fmtSize(selSize)}", color = INK, size = 11.sp, mono = true)
                 }
-                ChipBtn("导出") { toast(ctx, "导出将在 Phase C 接入") }
-                ChipBtn("重命名") { toast(ctx, "重命名将在 Phase C 接入") }
-                ChipBtn("删除") { toast(ctx, "删除将在 Phase C 接入") }
+                ChipBtn("导出") { exportSelected() }
+                ChipBtn("重命名") {
+                    val sel = visible.filter { selected.contains(it.key) }
+                    if (sel.size != 1) toast(ctx, "请只选中 1 个条目再重命名")
+                    else {
+                        renameTarget = sel[0]
+                        nameInput = sel[0].name
+                        dialog = "rename"
+                    }
+                }
+                ChipBtn("删除") { dialog = "delete" }
             }
         }
     }
 
+    if (busy) {
+        Box(
+            Modifier.fillMaxSize().background(Color(0x9903040A)).clickable(enabled = false) {},
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                Modifier.clip(RoundedCornerShape(3.dp)).background(PANEL).border(1.dp, CYAN, RoundedCornerShape(3.dp)).padding(horizontal = 20.dp, vertical = 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                T("◌", color = CYAN, size = 20.sp, mono = true)
+                Spacer(Modifier.height(6.dp))
+                T(busyText, color = INK, size = 11.sp, mono = true)
+            }
+        }
+    }
+    if (dialog == "add") {
+        CyberDialog(title = "添加", onClose = { dialog = "" }) {
+            NeonBtn("新建目录", modifier = Modifier.fillMaxWidth()) {
+                nameInput = ""
+                dialog = "newdir"
+            }
+            Spacer(Modifier.height(8.dp))
+            NeonBtn("上传文件（加密上传）", modifier = Modifier.fillMaxWidth()) {
+                dialog = ""
+                pickLauncher.launch(arrayOf("*/*"))
+            }
+            Spacer(Modifier.height(8.dp))
+            T("上传文件：系统文件选择器选一个文件 → 本地加密成密文分片 → 上传并更新目录索引。", color = FAINT, size = 10.sp)
+        }
+    }
+    if (dialog == "newdir") {
+        CyberDialog(title = "新建目录", onClose = { dialog = "" }) {
+            CyberInput(nameInput, { nameInput = it }, "目录名", Modifier.fillMaxWidth())
+            Spacer(Modifier.height(10.dp))
+            NeonBtn("创建", modifier = Modifier.fillMaxWidth(), enabled = nameInput.isNotBlank()) {
+                val nm = nameInput.trim()
+                dialog = ""
+                scope.launch {
+                    busy = true
+                    busyText = "正在新建目录…"
+                    try {
+                        withContext(Dispatchers.IO) {
+                            Native.data("mkdir", JSONObject().put("session", sessionId).put("parent", path).put("name", nm))
+                        }
+                        reloadTick++
+                        toast(ctx, "已新建目录：$nm")
+                    } catch (e: Throwable) {
+                        toast(ctx, "新建失败：${e.message}")
+                    } finally {
+                        busy = false
+                    }
+                }
+            }
+        }
+    }
+    if (dialog == "rename") {
+        val target = renameTarget
+        CyberDialog(title = "重命名", onClose = { dialog = "" }) {
+            if (target != null) T("原名称：${target.name}", color = FAINT, size = 10.sp, mono = true)
+            Spacer(Modifier.height(8.dp))
+            CyberInput(nameInput, { nameInput = it }, "新名称", Modifier.fillMaxWidth())
+            Spacer(Modifier.height(10.dp))
+            NeonBtn("保存", modifier = Modifier.fillMaxWidth(), enabled = nameInput.isNotBlank() && target != null) {
+                val nm = nameInput.trim()
+                val key = target?.key ?: return@NeonBtn
+                dialog = ""
+                scope.launch {
+                    busy = true
+                    busyText = "正在重命名…"
+                    try {
+                        withContext(Dispatchers.IO) {
+                            Native.data("rename", JSONObject().put("session", sessionId).put("key", key).put("new_name", nm))
+                        }
+                        resetSelection()
+                        reloadTick++
+                        toast(ctx, "已重命名为 $nm")
+                    } catch (e: Throwable) {
+                        toast(ctx, "重命名失败：${e.message}")
+                    } finally {
+                        busy = false
+                    }
+                }
+            }
+        }
+    }
+    if (dialog == "delete") {
+        val keys = visible.filter { selected.contains(it.key) }
+        CyberDialog(title = "删除确认", onClose = { dialog = "" }) {
+            T("确认删除选中的 ${keys.size} 个条目？", color = INK, size = 12.sp, weight = FontWeight.Bold)
+            Spacer(Modifier.height(6.dp))
+            T("只修改目录索引；共享的物理分片/目录按引用计数处理，最后一个引用删除时才清理。", color = FAINT, size = 10.sp)
+            Spacer(Modifier.height(10.dp))
+            NeonBtn("确认删除", modifier = Modifier.fillMaxWidth(), enabled = keys.isNotEmpty()) {
+                dialog = ""
+                scope.launch {
+                    busy = true
+                    busyText = "正在删除…"
+                    try {
+                        val arr = JSONArray()
+                        for (k in keys) arr.put(k.key)
+                        withContext(Dispatchers.IO) {
+                            Native.data("delete", JSONObject().put("session", sessionId).put("keys", arr))
+                        }
+                        resetSelection()
+                        reloadTick++
+                        toast(ctx, "已删除 ${keys.size} 个条目")
+                    } catch (e: Throwable) {
+                        toast(ctx, "删除失败：${e.message}")
+                        reloadTick++
+                    } finally {
+                        busy = false
+                    }
+                }
+            }
+        }
+    }
     if (sortOpen) {
         CyberDialog(title = "排序与筛选", onClose = { sortOpen = false }) {
             T("排序字段", color = FAINT, size = 10.sp, mono = true)

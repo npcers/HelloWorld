@@ -1,0 +1,14 @@
+[package]
+name = "fsc-space"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "fsc_space"
+path = "src/lib.rs"
+
+[dependencies]
+fsc-core = { path = "../core" }
+fsc-browse = { path = "../browse" }
+fsc-plugin = { path = "../plugin" }
