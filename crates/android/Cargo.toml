@@ -9,6 +9,7 @@ name = "fsc_android"
 crate-type = ["cdylib", "rlib"]
 
 # 已迁到 v2 协议/格式（.fscindex + 多物理分片），随根 workspace 一起构建与测试。
+# 安卓端直接内嵌各渠道 Backend（不起插件进程），桌面单测只需要 webdav。
 [dependencies]
 fsc-core = { path = "../core" }
 fsc-browse = { path = "../browse" }
@@ -17,12 +18,19 @@ jni = "0.21"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# 安卓上用纯 Rust 的 TLS；桌面上（跑测试与联调时）沿用系统证书。
 [target.'cfg(target_os = "android")'.dependencies]
 fsc-webdav = { path = "../webdav", default-features = false, features = ["tls-rustls"] }
+fsc-tianyi = { path = "../tianyi", default-features = false, features = ["tls-rustls"] }
+fsc-lanzou = { path = "../lanzou", default-features = false, features = ["tls-rustls"] }
+fsc-quark = { path = "../quark", default-features = false, features = ["tls-rustls"] }
+fsc-baidu = { path = "../baidu", default-features = false, features = ["tls-rustls"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 fsc-webdav = { path = "../webdav" }
+fsc-tianyi = { path = "../tianyi", default-features = false, features = ["tls-native"] }
+fsc-lanzou = { path = "../lanzou", default-features = false, features = ["tls-native"] }
+fsc-quark = { path = "../quark", default-features = false, features = ["tls-native"] }
+fsc-baidu = { path = "../baidu", default-features = false, features = ["tls-native"] }
 
 [dev-dependencies]
 base64 = "0.22"

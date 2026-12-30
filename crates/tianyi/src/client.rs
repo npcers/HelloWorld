@@ -127,14 +127,17 @@ pub struct Client {
 
 impl Client {
     pub fn new(username: &str, password: &str) -> Self {
-        let tls = native_tls::TlsConnector::new().expect("TLS init");
         let tokens = load_tokens(username.trim());
-        let agent = ureq::AgentBuilder::new()
+        let mut builder = ureq::AgentBuilder::new()
             .redirects(0)
             .timeout_connect(Duration::from_secs(15))
-            .timeout_read(Duration::from_secs(60))
-            .tls_connector(Arc::new(tls))
-            .build();
+            .timeout_read(Duration::from_secs(60));
+        #[cfg(feature = "tls-native")]
+        {
+            let tls = native_tls::TlsConnector::new().expect("TLS init");
+            builder = builder.tls_connector(Arc::new(tls));
+        }
+        let agent = builder.build();
         Self {
             agent,
             cookies: Mutex::new(Vec::new()),

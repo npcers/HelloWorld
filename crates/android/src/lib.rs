@@ -1,22 +1,27 @@
 //! 安卓端：核心库与网盘模块编译进宿主进程，通过 JNI 给 Kotlin 调用。
 //!
-//! 已迁到 v2 协议/格式：网盘目录由 `.fscindex` 加密索引描述，逻辑文件由 1..N 个物理密文分片组成；
-//! 目录解析与多分片区间读取复用 `fsc-browse`（与桌面同源的 v2 浏览逻辑，共享 `fsc-plugin` 的 Backend 接口）。
-//! 明文只在内存里：图片由 Kotlin 直接解码，视频由 Media3 的数据源按区间读取。
+//! v2 协议/格式：目录由 `.fscindex` 加密索引描述，逻辑文件由 1..N 个物理密文分片组成；
+//! 目录解析与多分片区间读取复用 `fsc-browse`。首批内嵌渠道：WebDAV / 天翼 / 蓝奏 / 百度 / 夸克。
+//! 控制面通过 `Native.api(method, paramsJson) -> envelopeJson` 统一进出，数据面 `Native.read` 读明文区间。
 #![allow(linker_messages)]
 
 use std::collections::HashMap;
 use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fsc_browse::{default_work_dir, Browser, BrowseSource, OpenedFile};
 use fsc_core::{Error, FileSource, ReadAt};
 use fsc_plugin::{Backend, Entry as RemoteEntry, ReadError};
-use fsc_webdav::WebdavBackend;
 use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{jint, jlong, jstring};
 use jni::JNIEnv;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+/// 全局递增的文件句柄，避免多个会话之间句柄冲突。
+static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 
 /// 列表里的一项：`key` 是传给 open/list 的逻辑 key，`name` 是解密后的原始名。
 #[derive(Debug, Clone, Serialize)]
@@ -26,14 +31,8 @@ pub struct Item {
     /// `file` 或 `dir`。
     pub kind: &'static str,
     pub size: u64,
+    pub mtime: i64,
     pub mime: Option<String>,
-}
-
-#[derive(Serialize)]
-struct Info {
-    name: String,
-    mime: Option<String>,
-    size: u64,
 }
 
 /// 打开文件的信息快照（JNI/测试用）。
@@ -44,17 +43,17 @@ pub struct FileInfo {
     pub size: u64,
 }
 
-/// 网盘上的一个文件：按区间向内置的网盘模块要密文。
-struct WebdavSource {
-    backend: Arc<WebdavBackend>,
+/// 网盘上的一个文件：按区间向内置的渠道 Backend 要密文。
+struct RemoteSource {
+    backend: Arc<dyn Backend>,
     path: String,
     size: u64,
     /// 退化后的本机密文：服务器不支持区间读取时整文件下载到这里。
     local: Mutex<Option<FileSource>>,
 }
 
-impl WebdavSource {
-    fn new(backend: Arc<WebdavBackend>, path: &str, size: u64) -> Self {
+impl RemoteSource {
+    fn new(backend: Arc<dyn Backend>, path: &str, size: u64) -> Self {
         Self {
             backend,
             path: path.to_string(),
@@ -90,7 +89,7 @@ impl WebdavSource {
     }
 }
 
-impl ReadAt for WebdavSource {
+impl ReadAt for RemoteSource {
     fn size(&self) -> u64 {
         self.size
     }
@@ -132,9 +131,9 @@ impl ReadAt for WebdavSource {
     }
 }
 
-/// 安卓侧的数据源：编译进来的 WebDAV 模块，不起插件进程、不走命名管道。
+/// 安卓侧的数据源：编译进来的渠道 Backend，不起插件进程、不走命名管道。
 struct BackendSource {
-    backend: Arc<WebdavBackend>,
+    backend: Arc<dyn Backend>,
 }
 
 impl BrowseSource for BackendSource {
@@ -148,7 +147,7 @@ impl BrowseSource for BackendSource {
 
     fn open_read(&self, path: &str) -> Result<Box<dyn ReadAt>, String> {
         let size = self.backend.stat(path).map_err(|e| e.to_string())?.size;
-        Ok(Box::new(WebdavSource::new(self.backend.clone(), path, size)))
+        Ok(Box::new(RemoteSource::new(self.backend.clone(), path, size)))
     }
 }
 
@@ -156,24 +155,25 @@ impl BrowseSource for BackendSource {
 pub struct Session {
     browser: Browser,
     files: HashMap<i64, OpenedFile>,
-    next_handle: i64,
 }
 
 impl Session {
-    pub fn connect(url: &str, user: &str, pass: &str) -> Result<Self, String> {
-        let mut backend = WebdavBackend::default();
-        backend.connect(url, user, pass)?;
-        let source: Arc<dyn BrowseSource> = Arc::new(BackendSource {
-            backend: Arc::new(backend),
-        });
+    fn from_backend(backend: Arc<dyn Backend>) -> Result<Self, String> {
+        let source: Arc<dyn BrowseSource> = Arc::new(BackendSource { backend });
         let browser = Browser::new(source, fsc_core::builtin_root_key(), &default_work_dir())?;
-        // 只读端要求网盘上已有「云上时光」工作目录（由电脑端创建/上传）。
         browser.check_work_dir()?;
         Ok(Self {
             browser,
             files: HashMap::new(),
-            next_handle: 1,
         })
+    }
+
+    /// 兼容旧单测/旧调用：WebDAV 直连。
+    pub fn connect(url: &str, user: &str, pass: &str) -> Result<Self, String> {
+        let mut backend = fsc_webdav::WebdavBackend::default();
+        backend.connect(url, user, pass)?;
+        let backend: Arc<dyn Backend> = Arc::new(backend);
+        Self::from_backend(backend)
     }
 
     /// 列目录：逻辑 key（`"/"` 表示工作目录根），返回解密后的原名与条目 key。
@@ -186,6 +186,7 @@ impl Session {
                 name: e.name,
                 kind: if e.is_dir { "dir" } else { "file" },
                 size: e.size,
+                mtime: e.mtime,
                 mime: e.mime,
             })
             .collect())
@@ -194,8 +195,7 @@ impl Session {
     /// 打开一个逻辑文件（支持多物理分片），返回句柄。
     pub fn open(&mut self, path: &str) -> Result<i64, String> {
         let file = self.browser.open(path)?;
-        let handle = self.next_handle;
-        self.next_handle += 1;
+        let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
         self.files.insert(handle, file);
         Ok(handle)
     }
@@ -219,20 +219,409 @@ impl Session {
     }
 }
 
-static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+// ───────── 渠道 / 账号 / 会话管理 ─────────
+
+/// 已保存账号（页面展示不含 password）。
+#[derive(Clone, Serialize, Deserialize)]
+struct Account {
+    channel: String,
+    url: String,
+    username: String,
+    password: String,
+    #[serde(default)]
+    extra: String,
+    #[serde(default)]
+    remark: String,
+    /// 渠道短名（天翼/蓝奏/百度/夸克/WebDAV），显示用。
+    #[serde(default)]
+    name: String,
+}
+
+const CHANNEL_IDS: [&str; 5] = ["webdav", "tianyi", "lanzou", "baidu", "quark"];
+const ACCOUNTS_AAD: &[u8] = b"fsc-android-accounts-v1";
+
+fn new_backend(channel: &str) -> Result<Box<dyn Backend>, String> {
+    match channel {
+        "webdav" => Ok(Box::new(fsc_webdav::WebdavBackend::default())),
+        "tianyi" => Ok(Box::new(fsc_tianyi::TianyiBackend::default())),
+        "lanzou" => Ok(Box::new(fsc_lanzou::LanzouBackend::default())),
+        "baidu" => Ok(Box::new(fsc_baidu::BaiduBackend::default())),
+        "quark" => Ok(Box::new(fsc_quark::QuarkBackend::default())),
+        other => Err(format!("未知渠道：{other}")),
+    }
+}
+
+fn is_missing(e: &str) -> bool {
+    let low = e.to_ascii_lowercase();
+    e.contains("找不到") || e.contains("不存在") || low.contains("not found") || low.contains("404")
+}
+
+/// 确保网盘根目录下存在 `云上时光` 工作目录（缺失则创建）。
+fn ensure_work_dir(backend: &dyn Backend) -> Result<String, String> {
+    let path = "/云上时光";
+    match backend.stat(path) {
+        Ok(e) if e.kind == fsc_plugin::EntryKind::Dir => Ok(path.to_string()),
+        Ok(_) => Err("网盘根目录同名位置不是文件夹：/云上时光".to_string()),
+        Err(e) if is_missing(&e) => {
+            backend
+                .mkdir(path)
+                .map_err(|err| format!("创建工作目录「云上时光」失败：{err}"))?;
+            Ok(path.to_string())
+        }
+        Err(e) => Err(format!("检查工作目录「云上时光」失败：{e}")),
+    }
+}
+
+struct State {
+    data_dir: PathBuf,
+    sessions: HashMap<i64, Session>,
+    /// 会话 id → 账号 url；以及显示信息。
+    session_urls: HashMap<i64, String>,
+    session_labels: HashMap<i64, String>,
+    session_channels: HashMap<i64, String>,
+    next_session: i64,
+    /// 登录中的 Backend（auth 状态机），连接成功后移入会话。
+    pending: HashMap<String, Box<dyn Backend>>,
+    accounts: Vec<Account>,
+}
+
+impl State {
+    fn accounts_file(&self) -> PathBuf {
+        self.data_dir.join("accounts.dat")
+    }
+
+    fn load_accounts(dir: &PathBuf) -> Vec<Account> {
+        let path = dir.join("accounts.dat");
+        let Ok(bytes) = std::fs::read(&path) else {
+            return Vec::new();
+        };
+        let root = fsc_core::builtin_root_key();
+        let Ok(plain) = fsc_core::open_blob(&root, ACCOUNTS_AAD, &bytes) else {
+            return Vec::new();
+        };
+        serde_json::from_slice::<Vec<Account>>(&plain).unwrap_or_default()
+    }
+
+    fn save_accounts(&self) -> Result<(), String> {
+        let json = serde_json::to_vec(&self.accounts).map_err(|e| e.to_string())?;
+        let root = fsc_core::builtin_root_key();
+        let blob = fsc_core::seal_blob(&root, ACCOUNTS_AAD, &json);
+        std::fs::create_dir_all(&self.data_dir).map_err(|e| format!("创建数据目录失败：{e}"))?;
+        let path = self.accounts_file();
+        let tmp = self
+            .data_dir
+            .join(format!("accounts.{}.tmp", fsc_core::random_name()));
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(&tmp, &blob).map_err(|e| format!("写入账号失败：{e}"))?;
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("保存账号失败".to_string());
+        }
+        Ok(())
+    }
+
+    fn account_public(&self, a: &Account) -> Value {
+        json!({
+            "channel": a.channel,
+            "url": a.url,
+            "username": a.username,
+            "extra": a.extra,
+            "remark": a.remark,
+            "name": a.name,
+            "label": account_label(a),
+            "connected": self.sessions.values().len() > 0 && self.session_urls.values().any(|u| u == &a.url),
+        })
+    }
+
+    fn connect_account(
+        &mut self,
+        channel: &str,
+        url: &str,
+        username: &str,
+        password: &str,
+        extra: &str,
+        remark: &str,
+    ) -> Result<Value, String> {
+        // 同一渠道登录中的 Backend 直接复用（短信/扫码/网页授权后的登录态在里面）；
+        // 否则（保存账号重连 / WebDAV 表单）新建一个 Backend。
+        let mut backend = match self.pending.remove(channel) {
+            Some(b) => b,
+            None => new_backend(channel)?,
+        };
+        backend.connect_with_extra(url, username, password, extra)?;
+        let name = backend.name().to_string();
+        let work_dir = ensure_work_dir(&*backend)?;
+        drop(work_dir);
+        let backend_arc: Arc<dyn Backend> = Arc::from(backend);
+        let session = Session::from_backend(backend_arc)?;
+
+        // 同 url 的旧会话先移除
+        let stale: Vec<i64> = self
+            .session_urls
+            .iter()
+            .filter(|(_, u)| u.as_str() == url)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stale {
+            self.sessions.remove(&id);
+            self.session_urls.remove(&id);
+            self.session_labels.remove(&id);
+            self.session_channels.remove(&id);
+        }
+
+        let sid = self.next_session;
+        self.next_session += 1;
+        let account = Account {
+            channel: channel.to_string(),
+            url: url.to_string(),
+            username: username.to_string(),
+            password: password.to_string(),
+            extra: extra.to_string(),
+            remark: remark.trim().to_string(),
+            name: name.clone(),
+        };
+        if let Some(existing) = self.accounts.iter_mut().find(|a| a.url == url) {
+            *existing = account.clone();
+        } else {
+            self.accounts.push(account.clone());
+        }
+        // 账号表落盘失败不阻断连接，只记录。
+        if let Err(e) = self.save_accounts() {
+            eprintln!("[android] 保存账号失败：{e}");
+        }
+        let label = account_label(&account);
+        self.sessions.insert(sid, session);
+        self.session_urls.insert(sid, url.to_string());
+        self.session_labels.insert(sid, label.clone());
+        self.session_channels.insert(sid, channel.to_string());
+        Ok(json!({
+            "session": sid,
+            "url": url,
+            "label": label,
+            "channel": channel,
+            "name": name,
+        }))
+    }
+}
+
+fn account_label(a: &Account) -> String {
+    let who = if !a.remark.trim().is_empty() {
+        a.remark.trim().to_string()
+    } else if !a.username.trim().is_empty() {
+        a.username.trim().to_string()
+    } else if !a.url.trim().is_empty() {
+        a.url.trim().to_string()
+    } else {
+        "账号".to_string()
+    };
+    if a.name.is_empty() {
+        who
+    } else {
+        format!("{} · {}", a.name, who)
+    }
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+fn with_state<T>(f: impl FnOnce(&mut State) -> Result<T, String>) -> Result<T, String> {
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_mut() {
+        Some(state) => f(state),
+        None => Err("安卓内核尚未初始化".to_string()),
+    }
+}
+
+fn with_session<T>(sid: i64, f: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
+    with_state(|state| {
+        let session = state
+            .sessions
+            .get_mut(&sid)
+            .ok_or_else(|| "网盘空间已断开".to_string())?;
+        f(session)
+    })
+}
+
+fn with_file<T>(handle: i64, f: impl FnOnce(&Session) -> Result<T, String>) -> Result<T, String> {
+    with_state(|state| {
+        for session in state.sessions.values() {
+            if session.files.contains_key(&handle) {
+                return f(session);
+            }
+        }
+        Err("文件已关闭".to_string())
+    })
+}
+
+fn handle_api(method: &str, params: Value) -> Result<Value, String> {
+    match method {
+        "init" => {
+            let dir = params
+                .get("dataDir")
+                .and_then(Value::as_str)
+                .ok_or("缺少 dataDir")?
+                .trim()
+                .to_string();
+            if dir.is_empty() {
+                return Err("dataDir 为空".to_string());
+            }
+            std::fs::create_dir_all(&dir).map_err(|e| format!("创建数据目录失败：{e}"))?;
+            // 插件代码用 FSC_DATA_DIR 存令牌（data/<channel>/<uid>.tok）。
+            std::env::set_var("FSC_DATA_DIR", &dir);
+            let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                let path = PathBuf::from(&dir);
+                let accounts = State::load_accounts(&path);
+                *guard = Some(State {
+                    data_dir: path,
+                    sessions: HashMap::new(),
+                    session_urls: HashMap::new(),
+                    session_labels: HashMap::new(),
+                    session_channels: HashMap::new(),
+                    next_session: 1,
+                    pending: HashMap::new(),
+                    accounts,
+                });
+            }
+            Ok(json!({ "dataDir": dir }))
+        }
+        "channels" => {
+            let mut out = Vec::new();
+            for id in CHANNEL_IDS {
+                let backend = new_backend(id)?;
+                let methods = backend.auth_methods();
+                out.push(json!({
+                    "id": id,
+                    "channelId": backend.channel_id(),
+                    "name": backend.name(),
+                    "methods": methods,
+                }));
+            }
+            Ok(Value::Array(out))
+        }
+        "auth" => {
+            let channel = params.get("channel").and_then(Value::as_str).ok_or("缺少 channel")?;
+            let op = params.get("op").and_then(Value::as_str).ok_or("缺少 op")?;
+            let op_params = params.get("params").cloned().unwrap_or(Value::Null);
+            with_state(|state| {
+                let backend = match state.pending.get_mut(channel) {
+                    Some(b) => b,
+                    None => {
+                        state.pending.insert(channel.to_string(), new_backend(channel)?);
+                        state.pending.get_mut(channel).expect("刚插入")
+                    }
+                };
+                backend.auth(op, op_params)
+            })
+        }
+        "connect" => {
+            let channel = params.get("channel").and_then(Value::as_str).ok_or("缺少 channel")?.to_string();
+            let url = params.get("url").and_then(Value::as_str).unwrap_or("").to_string();
+            let username = params.get("username").and_then(Value::as_str).unwrap_or("").to_string();
+            let password = params.get("password").and_then(Value::as_str).unwrap_or("").to_string();
+            let extra = params.get("extra").and_then(Value::as_str).unwrap_or("").to_string();
+            let remark = params.get("remark").and_then(Value::as_str).unwrap_or("").to_string();
+            with_state(|state| {
+                state.connect_account(&channel, &url, &username, &password, &extra, &remark)
+            })
+        }
+        "connect_saved" => {
+            let url = params.get("url").and_then(Value::as_str).ok_or("缺少 url")?.to_string();
+            with_state(|state| {
+                let account = state
+                    .accounts
+                    .iter()
+                    .find(|a| a.url == url)
+                    .cloned()
+                    .ok_or_else(|| "找不到已保存账号".to_string())?;
+                state.connect_account(
+                    &account.channel,
+                    &account.url,
+                    &account.username,
+                    &account.password,
+                    &account.extra,
+                    &account.remark,
+                )
+            })
+        }
+        "accounts" => with_state(|state| {
+            let accounts: Vec<Value> = state.accounts.iter().map(|a| state.account_public(a)).collect();
+            let mut sessions = Vec::new();
+            for (sid, url) in &state.session_urls {
+                sessions.push(json!({
+                    "session": sid,
+                    "url": url,
+                    "label": state.session_labels.get(sid).cloned().unwrap_or_default(),
+                    "channel": state.session_channels.get(sid).cloned().unwrap_or_default(),
+                }));
+            }
+            Ok(json!({ "accounts": accounts, "sessions": sessions }))
+        }),
+        "remove_account" | "logout" => {
+            let url = params.get("url").and_then(Value::as_str).unwrap_or("");
+            let sid = params.get("session").and_then(Value::as_i64);
+            with_state(|state| {
+                if !url.is_empty() {
+                    state.accounts.retain(|a| a.url != url);
+                    let _ = state.save_accounts();
+                    let ids: Vec<i64> = state
+                        .session_urls
+                        .iter()
+                        .filter(|(_, u)| u.as_str() == url)
+                        .map(|(id, _)| *id)
+                        .collect();
+                    for id in ids {
+                        state.sessions.remove(&id);
+                        state.session_urls.remove(&id);
+                        state.session_labels.remove(&id);
+                        state.session_channels.remove(&id);
+                    }
+                }
+                if let Some(id) = sid {
+                    state.sessions.remove(&id);
+                    state.session_urls.remove(&id);
+                    state.session_labels.remove(&id);
+                    state.session_channels.remove(&id);
+                }
+                Ok(json!({ "ok": true }))
+            })
+        }
+        "list" => {
+            let sid = params.get("session").and_then(Value::as_i64).ok_or("缺少 session")?;
+            let path = params.get("path").and_then(Value::as_str).unwrap_or("/").to_string();
+            let items = with_session(sid, |s| s.list(&path))?;
+            Ok(serde_json::to_value(items).map_err(|e| e.to_string())?)
+        }
+        "open" => {
+            let sid = params.get("session").and_then(Value::as_i64).ok_or("缺少 session")?;
+            let key = params.get("key").and_then(Value::as_str).ok_or("缺少 key")?.to_string();
+            let handle = with_session(sid, |s| s.open(&key))?;
+            Ok(json!({ "handle": handle }))
+        }
+        "info" => {
+            let handle = params.get("handle").and_then(Value::as_i64).ok_or("缺少 handle")?;
+            let meta = with_file(handle, |s| s.info(handle).ok_or_else(|| "文件已关闭".to_string()))?;
+            Ok(json!({ "name": meta.name, "mime": meta.mime, "size": meta.size }))
+        }
+        "close" => {
+            let handle = params.get("handle").and_then(Value::as_i64).ok_or("缺少 handle")?;
+            with_state(|state| {
+                for session in state.sessions.values_mut() {
+                    if session.files.contains_key(&handle) {
+                        session.close(handle);
+                        break;
+                    }
+                }
+                Ok(json!({ "ok": true }))
+            })
+        }
+        other => Err(format!("未知方法：{other}")),
+    }
+}
 
 /// JNI 边界：Rust 的 panic 不能穿过 C 的调用栈，拦下来变成错误返回。
 fn guarded<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
         .unwrap_or_else(|_| Err("内部错误".to_string()))
-}
-
-fn with_session<T>(f: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
-    let mut guard = SESSION.lock().unwrap_or_else(|e| e.into_inner());
-    match guard.as_mut() {
-        Some(session) => f(session),
-        None => Err("还没有连接网盘".to_string()),
-    }
 }
 
 fn to_jstring(env: &JNIEnv, text: &str) -> jstring {
@@ -247,77 +636,32 @@ fn read_string(env: &mut JNIEnv, text: &JString) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
-/// 连接网盘。成功返回空串，失败返回错误文字。
+/// 统一控制面：`api(method, paramsJson)` 返回 `{"ok":true,"data":...}` 或 `{"ok":false,"error":"..."}`。
 #[no_mangle]
-pub extern "system" fn Java_com_fsc_android_Native_connect<'local>(
+pub extern "system" fn Java_com_fsc_android_Native_api<'local>(
     env: JNIEnv<'local>,
     _class: JClass<'local>,
-    url: JString<'local>,
-    user: JString<'local>,
-    pass: JString<'local>,
+    method: JString<'local>,
+    params: JString<'local>,
 ) -> jstring {
     let mut env = env;
     let result = guarded(|| {
-        let url = read_string(&mut env, &url)?;
-        let user = read_string(&mut env, &user)?;
-        let pass = read_string(&mut env, &pass)?;
-        let session = Session::connect(&url, &user, &pass)?;
-        *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
-        Ok(String::new())
+        let method = read_string(&mut env, &method)?;
+        let params_text = read_string(&mut env, &params)?;
+        let params_value: Value = if params_text.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&params_text).map_err(|e| format!("参数不是合法 JSON：{e}"))?
+        };
+        match handle_api(&method, params_value) {
+            Ok(data) => Ok(serde_json::to_string(&json!({ "ok": true, "data": data })).map_err(|e| e.to_string())?),
+            Err(e) => Ok(serde_json::to_string(&json!({ "ok": false, "error": e })).map_err(|e| e.to_string())?),
+        }
     });
-    to_jstring(&env, &result.unwrap_or_else(|e| e))
-}
-
-/// 列目录，返回 JSON 数组；出错时返回错误文字（不是 JSON）。
-#[no_mangle]
-pub extern "system" fn Java_com_fsc_android_Native_list<'local>(
-    env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    path: JString<'local>,
-) -> jstring {
-    let mut env = env;
-    let result = guarded(|| {
-        let path = read_string(&mut env, &path)?;
-        let items = with_session(|s| s.list(&path))?;
-        serde_json::to_string(&items).map_err(|e| e.to_string())
-    });
-    to_jstring(&env, &result.unwrap_or_else(|e| e))
-}
-
-/// 打开一个文件，返回句柄；失败返回 -1。
-#[no_mangle]
-pub extern "system" fn Java_com_fsc_android_Native_open<'local>(
-    env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    path: JString<'local>,
-) -> jlong {
-    guarded(|| {
-        let mut env = env;
-        let path = read_string(&mut env, &path)?;
-        with_session(|s| s.open(&path))
-    })
-    .unwrap_or(-1)
-}
-
-/// 句柄对应的原始信息（JSON：name、mime、size）；句柄无效返回空串。
-#[no_mangle]
-pub extern "system" fn Java_com_fsc_android_Native_info<'local>(
-    env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    handle: jlong,
-) -> jstring {
-    let text = guarded(|| {
-        with_session(|s| {
-            let meta = s.info(handle).ok_or("文件已关闭")?;
-            serde_json::to_string(&Info {
-                name: meta.name,
-                mime: meta.mime,
-                size: meta.size,
-            })
-            .map_err(|e| e.to_string())
-        })
-    })
-    .unwrap_or_default();
+    let text = match result {
+        Ok(text) => text,
+        Err(e) => json!({ "ok": false, "error": e }).to_string(),
+    };
     to_jstring(&env, &text)
 }
 
@@ -337,7 +681,7 @@ pub extern "system" fn Java_com_fsc_android_Native_read<'local>(
     }
     guarded(|| {
         let mut plain = vec![0u8; len as usize];
-        let n = with_session(|s| s.read(handle, offset as u64, &mut plain))?;
+        let n = with_file(handle, |s| s.read(handle, offset as u64, &mut plain))?;
         // JNI 的字节数组是 i8。
         let bytes: &[i8] = unsafe { std::slice::from_raw_parts(plain.as_ptr() as *const i8, n) };
         env.set_byte_array_region(&buf, off, bytes)
@@ -347,19 +691,6 @@ pub extern "system" fn Java_com_fsc_android_Native_read<'local>(
     .unwrap_or(-1)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_fsc_android_Native_close<'local>(
-    _env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    handle: jlong,
-) {
-    let _ = guarded(|| {
-        with_session(|s| {
-            s.close(handle);
-            Ok(())
-        })
-    });
-}
 
 #[cfg(test)]
 mod tests {

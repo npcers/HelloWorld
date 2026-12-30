@@ -26,3 +26,5 @@ ureq = { version = "2.12", default-features = false, features = ["gzip"] }
 [features]
 default = ["tls-native"]
 tls-native = ["ureq/native-tls", "dep:native-tls"]
+# 安卓：rustls + webpki-roots（不依赖 OpenSSL/SChannel）
+tls-rustls = ["ureq/tls"]
