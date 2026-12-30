@@ -1171,9 +1171,8 @@ fun BrowseScreen(
     }
 }
 
-@Composable
-fun swipeLeftModifier(onSwipeLeft: () -> Unit): Modifier =
-    Modifier.pointerInput(onSwipeLeft) {
+fun Modifier.swipeLeftModifier(onSwipeLeft: () -> Unit): Modifier =
+    this.pointerInput(onSwipeLeft) {
         var total = 0f
         var fired = false
         detectHorizontalDragGestures(
