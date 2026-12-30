@@ -1101,7 +1101,7 @@ fun BrowseScreen(
     }
 
     fun exportSelected() {
-        val targets = visible.filter { selected.contains(it.key) }
+        val targets = items.filter { selected.contains(it.key) }
         if (targets.isEmpty()) return
         scope.launch {
             busy = true
