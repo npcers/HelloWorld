@@ -1,0 +1,30 @@
+[package]
+name = "fsc-quark"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "fsc_quark"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fsc-quark"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+fsc-core = { path = "../core" }
+fsc-plugin = { path = "../plugin" }
+hex = "0.4"
+md-5 = "0.10"
+native-tls = { version = "0.2", optional = true }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+rand = "0.8"
+serde_json = "1"
+sha1 = "0.10"
+ureq = { version = "2.12", default-features = false, features = ["gzip"] }
+
+[features]
+default = ["tls-native"]
+tls-native = ["ureq/native-tls", "dep:native-tls"]

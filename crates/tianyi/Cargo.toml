@@ -1,0 +1,33 @@
+﻿[package]
+name = "fsc-tianyi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "fsc_tianyi"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fsc-tianyi"
+path = "src/main.rs"
+
+[dependencies]
+fsc-plugin = { path = "../plugin" }
+fsc-core = { path = "../core" }
+aes = "0.8"
+base64 = "0.22"
+hex = "0.4"
+httpdate = "1"
+hmac = "0.12"
+md-5 = "0.10"
+native-tls = "0.2"
+qrcode = "0.14"
+image = { version = "0.25", default-features = false, features = ["png"] }
+rand = "0.8"
+rsa = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+ureq = { version = "2.12", default-features = false, features = ["native-tls"] }
+url = "2"

@@ -1,0 +1,33 @@
+[package]
+name = "fsc-webdav"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "fsc_webdav"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fsc-webdav"
+path = "src/main.rs"
+
+[dependencies]
+fsc-plugin = { path = "../plugin" }
+base64 = "0.22"
+httpdate = "1"
+native-tls = { version = "0.2", optional = true }
+quick-xml = "0.38"
+rand = "0.8"
+serde_json = "1"
+ureq = { version = "2.12", default-features = false }
+
+[features]
+default = ["tls-native"]
+# 桌面端：走系统证书（Windows 证书库）。
+tls-native = ["ureq/native-tls", "dep:native-tls"]
+# 安卓端：纯 Rust 的 rustls 加内置根证书，不依赖 OpenSSL。
+tls-rustls = ["ureq/tls"]
+
+[dev-dependencies]
+fsc-core = { path = "../core" }

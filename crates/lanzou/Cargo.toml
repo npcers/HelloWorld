@@ -1,0 +1,25 @@
+[package]
+name = "fsc-lanzou"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "fsc_lanzou"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fsc-lanzou"
+path = "src/main.rs"
+
+[dependencies]
+fsc-plugin = { path = "../plugin" }
+native-tls = { version = "0.2", optional = true }
+rand = "0.8"
+regex = "1"
+serde_json = "1"
+ureq = { version = "2.12", default-features = false, features = ["gzip"] }
+
+[features]
+default = ["tls-native"]
+tls-native = ["ureq/native-tls", "dep:native-tls"]

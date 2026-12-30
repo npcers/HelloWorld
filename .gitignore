@@ -1,7 +1,17 @@
-out/
-*.p12
-*.pem
-*.der
-build/
-.gradle/
-local.properties
+# Rust / Cargo
+target/
+**/target/
+
+# Android / Gradle
+android/.gradle/
+android/app/build/
+android/build/
+android/app/src/main/jniLibs/
+android/local.properties
+
+# IDE / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db

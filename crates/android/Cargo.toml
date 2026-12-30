@@ -1,0 +1,28 @@
+[package]
+name = "fsc-android"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "fsc_android"
+crate-type = ["cdylib", "rlib"]
+
+# 已迁到 v2 协议/格式（.fscindex + 多物理分片），随根 workspace 一起构建与测试。
+[dependencies]
+fsc-core = { path = "../core" }
+fsc-browse = { path = "../browse" }
+fsc-plugin = { path = "../plugin" }
+jni = "0.21"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# 安卓上用纯 Rust 的 TLS；桌面上（跑测试与联调时）沿用系统证书。
+[target.'cfg(target_os = "android")'.dependencies]
+fsc-webdav = { path = "../webdav", default-features = false, features = ["tls-rustls"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+fsc-webdav = { path = "../webdav" }
+
+[dev-dependencies]
+base64 = "0.22"

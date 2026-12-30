@@ -1,0 +1,28 @@
+[package]
+name = "fsc-baidu"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "fsc_baidu"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fsc-baidu"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+fsc-core = { path = "../core" }
+fsc-plugin = { path = "../plugin" }
+md-5 = "0.10"
+native-tls = { version = "0.2", optional = true }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+rand = "0.8"
+serde_json = "1"
+ureq = { version = "2.12", default-features = false, features = ["gzip"] }
+
+[features]
+default = ["tls-native"]
+tls-native = ["ureq/native-tls", "dep:native-tls"]

@@ -1,0 +1,32 @@
+[package]
+name = "fsc-app"
+version = "0.12.30"
+edition = "2021"
+publish = false
+
+[lib]
+name = "fsc_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fsc"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[features]
+# 生产构建必须带这个 feature：Tauri 2 用它区分「加载 devUrl」还是「加载内嵌 frontendDist」。
+# 直接用 `cargo build --release` 不带它，运行时会去连 http://127.0.0.1:5173（dev）从而连接被拒。
+# 开发模式（tauri dev）不加这个 feature。模板默认不启用，发布构建由 build.bat/dev.bat 显式传入。
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rand = "0.8"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
+fsc-core = { path = "../crates/core" }
+fsc-plugin = { path = "../crates/plugin" }

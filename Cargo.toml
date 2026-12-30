@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/plugin",
+    "crates/webdav",
+    "crates/tianyi",
+    "crates/lanzou",
+    "crates/aliyun",
+    "crates/quark",
+    "crates/baidu",
+    "crates/browse",
+    "crates/android",
+    "src-tauri",
+]
+
+# 本地定制 tauri-build：让 Windows 资源「文件说明」取 bundle.shortDescription（一句话简介），
+# 「产品名称」取 productName，「版权」取 bundle.copyright；上游 2.8.1 的文件说明与产品名称共用一个字段。
+[patch.crates-io]
+tauri-build = { path = "vendor/tauri-build" }
