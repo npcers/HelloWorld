@@ -513,6 +513,22 @@ fun App() {
         return res
     }
 
+    suspend fun authLoop(channel: String, op: String, params: JSONObject, onMessage: (String) -> Unit): JSONObject {
+        var reply = apiIO("auth", JSONObject().put("channel", channel).put("op", op).put("params", params)) as JSONObject
+        var step = 0
+        while (reply.optString("status") == "need_webview" && step < 4) {
+            val req = reply.optJSONObject("webview") ?: break
+            onMessage("请在打开的页面完成验证…")
+            val outcome = runWebLogin(req) ?: throw RuntimeException("已取消验证")
+            reply = apiIO(
+                "auth",
+                JSONObject().put("channel", channel).put("op", "webview_result").put("params", JSONObject(outcome)),
+            ) as JSONObject
+            step++
+        }
+        return reply
+    }
+
     suspend fun doWebAuth(channel: String, onMessage: (String) -> Unit) {
         var reply = apiIO(
             "auth",
@@ -640,6 +656,58 @@ fun App() {
                         }
                     }
                 },
+                onSmsSend = { channel, phone, setStatus, setBusy ->
+                    scope.launch {
+                        setBusy(true)
+                        setStatus("")
+                        try {
+                            val r = authLoop(channel, "sms_send", JSONObject().put("phone", phone)) { msg -> setStatus(msg) }
+                            setStatus(r.optString("message").ifEmpty { "验证码已发送，请查收短信" })
+                        } catch (e: Throwable) {
+                            setStatus("发送验证码失败：${e.message}")
+                        } finally {
+                            setBusy(false)
+                        }
+                    }
+                },
+                onSmsLogin = { channel, phone, code, setStatus, setBusy ->
+                    scope.launch {
+                        setBusy(true)
+                        setStatus("")
+                        try {
+                            val r = authLoop(channel, "sms_login", JSONObject().put("phone", phone).put("code", code)) { msg -> setStatus(msg) }
+                            if (r.optString("status") == "connected") {
+                                val acc = r.optJSONObject("account") ?: throw RuntimeException("登录回执缺少账号信息")
+                                doConnect(channel, acc.optString("url"), acc.optString("username"), acc.optString("password"), acc.optString("extra"), "")
+                            } else {
+                                setStatus(r.optString("message").ifEmpty { "登录未完成（${r.optString("status")}）" })
+                            }
+                        } catch (e: Throwable) {
+                            setStatus("登录失败：${e.message}")
+                        } finally {
+                            setBusy(false)
+                        }
+                    }
+                },
+                onFormLogin = { channel, username, password, setStatus, setBusy ->
+                    scope.launch {
+                        setBusy(true)
+                        setStatus("")
+                        try {
+                            val r = authLoop(channel, "form_login", JSONObject().put("username", username).put("password", password)) { msg -> setStatus(msg) }
+                            if (r.optString("status") == "connected") {
+                                val acc = r.optJSONObject("account") ?: throw RuntimeException("登录回执缺少账号信息")
+                                doConnect(channel, acc.optString("url"), acc.optString("username"), acc.optString("password"), acc.optString("extra"), "")
+                            } else {
+                                setStatus(r.optString("message").ifEmpty { "登录未完成（${r.optString("status")}）" })
+                            }
+                        } catch (e: Throwable) {
+                            setStatus("登录失败：${e.message}")
+                        } finally {
+                            setBusy(false)
+                        }
+                    }
+                },
                 onBaiduAuth = { a, b, c, onQr, setBusy ->
                     scope.launch {
                         setBusy(true)
@@ -732,6 +800,9 @@ fun ConnectScreen(
     onWebdavConnect: (String, String, String, String, (String) -> Unit, (Boolean) -> Unit) -> Unit,
     onSavedConnect: (String) -> Unit,
     onWebAuth: (String, (String) -> Unit, (Boolean) -> Unit) -> Unit,
+    onSmsSend: (String, String, (String) -> Unit, (Boolean) -> Unit) -> Unit,
+    onSmsLogin: (String, String, String, (String) -> Unit, (Boolean) -> Unit) -> Unit,
+    onFormLogin: (String, String, String, (String) -> Unit, (Boolean) -> Unit) -> Unit,
     onBaiduAuth: (String, String, String, (String, ImageBitmap?) -> Unit, (Boolean) -> Unit) -> Unit,
 ) {
     var selected by remember { mutableStateOf(channels.firstOrNull()?.id ?: "webdav") }
@@ -746,6 +817,10 @@ fun ConnectScreen(
     var bSecret by remember { mutableStateOf("") }
     var baiduLoaded by remember { mutableStateOf(false) }
     var qrBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+    var smsPhone by remember { mutableStateOf("") }
+    var smsCode by remember { mutableStateOf("") }
+    var lUser by remember { mutableStateOf("") }
+    var lPass by remember { mutableStateOf("") }
 
     LaunchedEffect(selected) {
         if (selected == "baidu" && !baiduLoaded) {
@@ -867,17 +942,63 @@ fun ConnectScreen(
                     }
                 }
                 else -> {
-                    T("$channelName · 网页登录", color = CYAN, size = 12.sp, weight = FontWeight.Bold, mono = true)
-                    Spacer(Modifier.height(6.dp))
-                    T("点击后在官方登录页完成扫码/短信/密码验证，登录状态自动回传（验证码/滑块都在网页内完成）。", color = FAINT, size = 10.sp)
-                    Spacer(Modifier.height(12.dp))
+                    T("$channelName · 登录", color = CYAN, size = 12.sp, weight = FontWeight.Bold, mono = true)
+                    Spacer(Modifier.height(10.dp))
+                    if (selected == "lanzou") {
+                        T("账号密码登录", color = FAINT, size = 10.sp, mono = true)
+                        Spacer(Modifier.height(6.dp))
+                        CyberInput(lUser, { lUser = it }, "账号（邮箱/手机号）", Modifier.fillMaxWidth())
+                        Spacer(Modifier.height(8.dp))
+                        CyberInput(lPass, { lPass = it }, "密码", Modifier.fillMaxWidth(), password = true)
+                        Spacer(Modifier.height(10.dp))
+                        NeonBtn(
+                            if (busy) "登录中…" else "账号登录",
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = !busy && lUser.isNotBlank() && lPass.isNotBlank(),
+                        ) {
+                            status = ""
+                            onFormLogin(selected, lUser.trim(), lPass, { status = it }, { busy = it })
+                        }
+                        Spacer(Modifier.height(14.dp))
+                        T("或", color = FAINT, size = 10.sp, mono = true)
+                        Spacer(Modifier.height(8.dp))
+                    } else {
+                        T("短信验证码登录", color = FAINT, size = 10.sp, mono = true)
+                        Spacer(Modifier.height(6.dp))
+                        CyberInput(smsPhone, { smsPhone = it }, "手机号", Modifier.fillMaxWidth())
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            CyberInput(smsCode, { smsCode = it }, "验证码", Modifier.weight(1f))
+                            NeonBtn(
+                                if (busy) "…" else "获取验证码",
+                                enabled = !busy && smsPhone.isNotBlank(),
+                            ) {
+                                status = ""
+                                onSmsSend(selected, smsPhone.trim(), { status = it }, { busy = it })
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        NeonBtn(
+                            if (busy) "登录中…" else "短信登录",
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = !busy && smsPhone.isNotBlank() && smsCode.isNotBlank(),
+                        ) {
+                            status = ""
+                            onSmsLogin(selected, smsPhone.trim(), smsCode.trim(), { status = it }, { busy = it })
+                        }
+                        Spacer(Modifier.height(14.dp))
+                        T("或 网页登录", color = FAINT, size = 10.sp, mono = true)
+                        Spacer(Modifier.height(8.dp))
+                    }
                     NeonBtn(
                         if (busy) "授权中…" else "打开网页登录",
                         modifier = Modifier.fillMaxWidth(),
                         enabled = !busy,
                     ) {
+                        status = ""
                         onWebAuth(selected, { status = it }, { busy = it })
                     }
+                    T("网页登录在官方页面完成（桌面 UA），验证码/滑块小窗会自动回传；若登录后仍停住请稍等几秒或系统返回键取消。", color = FAINT, size = 9.5.sp)
                     if (status.isNotEmpty()) {
                         Spacer(Modifier.height(10.dp))
                         T(status, color = SOFT, size = 11.sp)
