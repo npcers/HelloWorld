@@ -1362,6 +1362,7 @@ fun App() {
                 },
                 externalAction = viewerAction,
                 onExternalAction = { viewerAction = null },
+                parallel = settings.parallel,
             )
             if (drawerOpen) {
                 DrawerOverlay(
@@ -2117,6 +2118,7 @@ fun BrowseScreen(
     onOpenViewer: (List<Item>, Int) -> Unit,
     externalAction: Pair<String, Item>? = null,
     onExternalAction: () -> Unit = {},
+    parallel: Int = 2,
 ) {
     val ctx = LocalContext.current
     val appPrefs = remember(ctx) { prefs(ctx) }
@@ -2174,8 +2176,8 @@ fun BrowseScreen(
             var skipCount = 0
             var cancelled = false
             val errors = ArrayList<String>()
-            val parallel = settings.parallel.coerceIn(1, 6)
-            val sem = Semaphore(parallel)
+            val jobs = parallel.coerceIn(1, 6)
+            val sem = Semaphore(jobs)
             try {
                 coroutineScope {
                     files.forEachIndexed { idx, f ->
@@ -2321,10 +2323,6 @@ fun BrowseScreen(
         selected = emptySet()
     }
 
-    fun exportSelected() {
-        exportItems(items.filter { selected.contains(it.key) })
-    }
-
     fun doRefresh() {
         scope.launch {
             // 刷新：让渠道丢弃内部缓存（直链/列表）并清空浏览引擎目录缓存，再重新读当前目录。
@@ -2465,6 +2463,10 @@ fun BrowseScreen(
             }
             resetSelection()
         }
+    }
+
+    fun exportSelected() {
+        exportItems(items.filter { selected.contains(it.key) })
     }
 
     // 查看器内操作：先关闭查看器，再由这里在列表页执行导出/分享/重命名/删除/详情。
