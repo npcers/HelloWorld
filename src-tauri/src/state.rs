@@ -50,4 +50,7 @@ pub struct AppState {
     pub auth_sessions: Mutex<HashMap<String, Arc<Plugin>>>,
     /// 单向镜像同步（1→N）管理器：任务配置、调度与运行状态。
     pub sync: Arc<crate::sync::SyncManager>,
+    /// 维护操作（清理孤儿等）进行中：为真时传输队列与镜像同步都不启动新任务，
+    /// 避免在途上传的分片尚未写入索引时被当成孤儿删除。
+    pub maintenance: std::sync::atomic::AtomicBool,
 }

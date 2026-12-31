@@ -29,4 +29,7 @@ serde_json = "1"
 rand = "0.8"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
 fsc-core = { path = "../crates/core" }
+fsc-index = { path = "../crates/index" }
+fsc-space = { path = "../crates/space" }
 fsc-plugin = { path = "../crates/plugin" }
+fsc-settings = { path = "../crates/settings" }

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/core",
+    "crates/index",
     "crates/plugin",
     "crates/webdav",
     "crates/tianyi",
@@ -12,6 +13,8 @@ members = [
     "crates/browse",
     "crates/android",
     "crates/space",
+    "crates/settings",
+    "crates/auth",
     "src-tauri",
 ]
 

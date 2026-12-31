@@ -10,161 +10,17 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::sync::Arc;
 
-use fsc_core::{guess_mime, open_blob, seal_blob, Container, EntryKind, ReadAt, RootKey};
+use fsc_core::{guess_mime, Container, ReadAt, RootKey};
 use fsc_plugin::{Entry as RemoteEntry, EntryKind as RemoteKind};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-/// 网盘工作目录名（根目录下的明文目录）：逻辑命名空间以它为根。
-pub const WORK_DIR_NAME: &str = "云上时光";
-/// 每个物理目录里的加密索引文件名。
-pub const INDEX_NAME: &str = ".fscindex";
-/// 索引格式版本（与桌面端一致）。
-pub const INDEX_VERSION: u32 = 1;
-const INDEX_AAD: &[u8] = b"fsc-index-v2";
-const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
-
-fn default_version() -> u32 {
-    INDEX_VERSION
-}
-
-/// 加密索引里的一项（与桌面 `.fscindex` 字段完全兼容）。
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct IndexEntry {
-    /// 解密后的原名（文件或目录）。
-    pub name: String,
-    pub kind: EntryKind,
-    /// 目录：物理目录名（随机十六进制）。
-    #[serde(default)]
-    pub phys: String,
-    /// 文件：按顺序排列的物理分片文件名（随机十六进制）。
-    #[serde(default)]
-    pub parts: Vec<String>,
-    /// 逻辑文件明文总大小（目录为 0）。
-    pub size: u64,
-    pub mtime: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mime: Option<String>,
-    /// 物理内容实际所在目录（网盘物理路径，仅同账号移动后使用）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub phys_base: Option<String>,
-    /// 目录的子树明文总大小（文件条目为 None；旧索引/未计算时 None 视为 0）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dir_size: Option<u64>,
-}
-
-impl IndexEntry {
-    pub fn is_dir(&self) -> bool {
-        self.kind == EntryKind::Dir
-    }
-
-    /// 网盘逻辑 key：目录 = 父 key + 物理目录名；文件 = 父 key + 首分片名。
-    pub fn remote_key(&self, parent: &str) -> String {
-        if self.is_dir() {
-            join_path(parent, &self.phys)
-        } else {
-            join_path(
-                parent,
-                self.parts.first().map(String::as_str).unwrap_or(""),
-            )
-        }
-    }
-
-    /// 条目物理内容所在的父目录：优先 `phys_base`，否则就是索引所在目录。
-    pub fn physical_base<'a>(&'a self, parent_real: &'a str) -> &'a str {
-        self.phys_base
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(parent_real)
-    }
-
-    pub fn matches_key_name(&self, name: &str) -> bool {
-        if self.is_dir() {
-            self.phys == name
-        } else {
-            self.parts.first().map(|p| p == name).unwrap_or(false)
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct IndexFile {
-    #[serde(default = "default_version")]
-    pub version: u32,
-    #[serde(default)]
-    pub entries: Vec<IndexEntry>,
-}
-
-impl Default for IndexFile {
-    fn default() -> Self {
-        Self {
-            version: INDEX_VERSION,
-            entries: Vec::new(),
-        }
-    }
-}
-
-/// 解密解析一份 `.fscindex` 字节（版本不符/损坏返回错误）。
-pub fn decode_index(bytes: &[u8], root: &RootKey) -> Result<IndexFile, String> {
-    let plain = open_blob(root, INDEX_AAD, bytes).map_err(|e| format!("目录索引解密失败：{e}"))?;
-    let index: IndexFile =
-        serde_json::from_slice(&plain).map_err(|e| format!("目录索引解析失败：{e}"))?;
-    if index.version != INDEX_VERSION {
-        return Err(format!("目录索引版本不支持：{}", index.version));
-    }
-    Ok(index)
-}
-
-/// 把索引编码加密成 `.fscindex` 字节（测试/工具用）。
-pub fn encode_index(index: &IndexFile, root: &RootKey) -> Result<Vec<u8>, String> {
-    let mut copy = index.clone();
-    copy.version = INDEX_VERSION;
-    let json = serde_json::to_vec(&copy).map_err(|e| format!("序列化目录索引失败：{e}"))?;
-    Ok(seal_blob(root, INDEX_AAD, &json))
-}
-
-/// 默认的工作目录绝对路径：`/云上时光`。
-pub fn default_work_dir() -> String {
-    format!("/{WORK_DIR_NAME}")
-}
-
-/// 拼接网盘绝对路径。
-pub fn join_path(dir: &str, name: &str) -> String {
-    if dir == "/" {
-        format!("/{name}")
-    } else if dir.ends_with('/') {
-        format!("{dir}{name}")
-    } else {
-        format!("{dir}/{name}")
-    }
-}
-
-/// 规范化网盘路径：去重复斜杠与结尾斜杠，拒绝 `..` 路径段。
-pub fn normalize_path(path: &str) -> Result<String, String> {
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in path.split('/').filter(|s| !s.is_empty()) {
-        if seg == ".." {
-            return Err("路径不能包含 ..".to_string());
-        }
-        if seg != "." {
-            parts.push(seg);
-        }
-    }
-    if parts.is_empty() {
-        Ok("/".to_string())
-    } else {
-        Ok(format!("/{}", parts.join("/")))
-    }
-}
-
-fn is_missing_error(error: &str) -> bool {
-    let lower = error.to_ascii_lowercase();
-    error.contains("找不到")
-        || error.contains("不存在")
-        || error.contains("没有返回该路径")
-        || lower.contains("not found")
-        || lower.contains("404")
-}
+// 索引模型、编解码与路径规则统一来自共享 crate `fsc-index`（桌面端同样使用），这里仅做重导出，
+// 保持安卓端既有 `fsc_browse::*` 调用面不变。
+pub use fsc_index::{
+    decode_index, default_work_dir, encode_index, is_missing_error, join_path, normalize_path,
+    IndexEntry, IndexFile, INDEX_NAME, INDEX_VERSION, WORK_DIR_NAME,
+};
+use fsc_index::MAX_INDEX_BYTES;
 
 /// 浏览数据源：安卓是编译进来的 Backend，桌面是插件宿主。
 pub trait BrowseSource: Send + Sync {
@@ -296,40 +152,17 @@ impl Browser {
         }
     }
 
-    fn split_key(key: &str) -> Result<(&str, &str), String> {
-        let Some((parent, name)) = key.rsplit_once('/') else {
-            return Err(format!("无效的路径：{key}"));
-        };
-        if name.is_empty() {
-            return Err(format!("无效的路径：{key}"));
-        }
-        let parent = if parent.is_empty() { "/" } else { parent };
-        Ok((parent, name))
-    }
-
     /// 逻辑目录 key → 真实物理目录路径（`phys_base` 指向的共享目录也能解析）。
     pub fn resolve_dir_real(&mut self, key: &str) -> Result<String, String> {
+        struct Adapter<'a>(&'a mut Browser);
+        impl fsc_index::IndexSource for Adapter<'_> {
+            fn load_index(&mut self, real_dir: &str) -> Result<IndexFile, String> {
+                self.0.load_index_cached(real_dir)
+            }
+        }
         let key = self.normalize_key(key)?;
-        if key == self.work_dir {
-            return Ok(self.work_dir.clone());
-        }
-        let (parent_key, token) = Self::split_key(&key)?;
-        if parent_key == "/" {
-            return Ok(key);
-        }
-        let parent_real = self.resolve_dir_real(parent_key)?;
-        let index = self.load_index_cached(&parent_real)?;
-        if let Some(entry) = index
-            .entries
-            .iter()
-            .find(|e| e.is_dir() && e.phys == token)
-        {
-            return Ok(join_path(entry.physical_base(&parent_real), &entry.phys));
-        }
-        if !index.entries.is_empty() {
-            return Err(format!("目录索引里找不到目录：{token}"));
-        }
-        Ok(key)
+        let mut adapter = Adapter(self);
+        fsc_index::resolve_dir_real(&key, &mut adapter)
     }
 
     fn load_index_cached(&mut self, real: &str) -> Result<IndexFile, String> {
@@ -402,8 +235,7 @@ impl Browser {
     fn find_entry(&mut self, key: &str) -> Result<(String, String, IndexEntry), String> {
         let (parent_key, name) = {
             let key = self.normalize_key(key)?;
-            let (p, n) = Self::split_key(&key)?;
-            (p.to_string(), n.to_string())
+            fsc_index::split_key(&key)?
         };
         let parent_real = self.resolve_dir_real(&parent_key)?;
         let index = self.load_index_forced(&parent_real)?;
@@ -464,7 +296,9 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fsc_core::{encrypt_stream, EncryptOptions, MemSource, DEFAULT_CHUNK_SIZE};
+    use fsc_core::{
+        encrypt_stream, EncryptOptions, EntryKind, MemSource, DEFAULT_CHUNK_SIZE,
+    };
     use fsc_plugin::{Entry, EntryKind as PluginKind};
     use std::sync::Mutex;
 

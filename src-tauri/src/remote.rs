@@ -6,6 +6,7 @@
 //! - 真实物理目录：目录条目可带 `phys_base`（同账号移动后物理内容留在原物理目录），
 //!   真实路径 = `join(entry.physical_base(父真实目录), entry.phys)`。
 
+use std::collections::HashMap;
 use std::io::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,26 +18,13 @@ use crate::file::FileLoc;
 use crate::index::{self, IndexEntry, IndexFile, RemoteCache};
 use crate::ops::{self, validate_name, TEXT_LIMIT};
 
-/// 网盘路径规范化：去重斜杠、去掉结尾斜杠（根目录保留为 `/`）。
-pub fn normalize_remote(path: &str) -> String {
-    let mut out = String::with_capacity(path.len() + 1);
-    for segment in path.split('/').filter(|s| !s.is_empty()) {
-        out.push('/');
-        out.push_str(segment);
-    }
-    if out.is_empty() {
-        out.push('/');
-    }
-    out
+/// 网盘路径规范化：共享规则（拒绝 `..` 路径段、忽略 `.` 段、去重斜杠、根目录保留为 `/`）。
+pub fn normalize_remote(path: &str) -> Result<String, String> {
+    fsc_index::normalize_path(path)
 }
 
-pub fn join(dir: &str, name: &str) -> String {
-    if dir == "/" {
-        format!("/{name}")
-    } else {
-        format!("{dir}/{name}")
-    }
-}
+/// 拼接网盘绝对路径（共享实现）。
+pub use fsc_index::join_path as join;
 
 pub(crate) fn put_cache(cache: &Arc<Mutex<RemoteCache>>, parent: &str, index: &IndexFile) {
     cache
@@ -50,39 +38,57 @@ fn drop_cache(cache: &Arc<Mutex<RemoteCache>>, parent: &str) {
     cache.lock().unwrap().indices.remove(parent);
 }
 
-/// 逻辑目录 key → 真实物理目录路径。
-/// 普通目录（从未移动）逻辑 key 就等于物理路径；被移动过的目录按 `phys_base` 链解析回原物理位置。
+/// 把桌面端插件 + 会话索引缓存适配成共享索引层的数据源。
+struct CacheIndexSource<'a> {
+    plugin: &'a Arc<Plugin>,
+    indices: &'a Arc<Mutex<RemoteCache>>,
+    root: &'a RootKey,
+}
+
+impl fsc_index::IndexSource for CacheIndexSource<'_> {
+    fn load_index(&mut self, real_dir: &str) -> Result<IndexFile, String> {
+        Ok((*index::load_remote_cached(self.plugin, self.indices, real_dir, self.root)?).clone())
+    }
+}
+
+/// 删除路径用：在缓存索引读取之上提供物理删除与列目录。
+struct CachePhysicalStore<'a> {
+    plugin: &'a Arc<Plugin>,
+    indices: &'a Arc<Mutex<RemoteCache>>,
+    root: &'a RootKey,
+}
+
+impl fsc_index::IndexSource for CachePhysicalStore<'_> {
+    fn load_index(&mut self, real_dir: &str) -> Result<IndexFile, String> {
+        Ok((*index::load_remote_cached(self.plugin, self.indices, real_dir, self.root)?).clone())
+    }
+}
+
+impl fsc_index::PhysicalStore for CachePhysicalStore<'_> {
+    fn remove(&mut self, path: &str) -> Result<(), String> {
+        self.plugin.remove(path)
+    }
+
+    fn list_names(&mut self, dir: &str) -> Result<Vec<String>, String> {
+        Ok(self
+            .plugin
+            .list(dir)?
+            .into_iter()
+            .map(|e| e.name)
+            .collect())
+    }
+}
+
+/// 逻辑目录 key → 真实物理目录路径（共享解析：普通目录逻辑 key 即物理路径；
+/// 被移动过的目录按 `phys_base` 链解析回原物理位置）。
 pub fn resolve_dir_real(
     plugin: &Arc<Plugin>,
     indices: &Arc<Mutex<RemoteCache>>,
     root: &RootKey,
     key: &str,
 ) -> Result<String, String> {
-    let key = normalize_remote(key);
-    if key == "/" {
-        return Ok("/".to_string());
-    }
-    let (parent_key, token) = index::split_remote_key(&key)?;
-    // 工作目录根的直接父级是网盘根目录 `/`：FSC 不在根目录维护索引，直接按真实路径处理。
-    if parent_key == "/" {
-        return Ok(key);
-    }
-    let parent_real = resolve_dir_real(plugin, indices, root, &parent_key)?;
-    let index = index::load_remote_cached(plugin, indices, &parent_real, root)?;
-    if let Some(entry) = index
-        .entries
-        .iter()
-        .find(|e| e.is_dir() && e.phys == token)
-    {
-        return Ok(join(entry.physical_base(&parent_real), &entry.phys));
-    }
-    // 父目录索引存在条目却找不到该目录：说明这个路径不是当前空间/当前位置的逻辑 key
-    // （常见于跨空间切换时的旧路径、目录已被移动/删除）。直接报错，避免把物理目录当逻辑目录打开。
-    if !index.entries.is_empty() {
-        return Err(format!("目录索引里找不到目录：{}", export_name(&token)));
-    }
-    // 容错：父目录索引为空/缺失（旧数据或尚未建立索引），按真实物理路径处理。
-    Ok(key)
+    let mut source = CacheIndexSource { plugin, indices, root };
+    fsc_index::resolve_dir_real(key, &mut source)
 }
 
 /// 按逻辑 key 定位条目：返回（父目录逻辑 key，父目录真实物理路径，父目录索引，条目下标）。
@@ -92,7 +98,7 @@ pub fn find_entry(
     root: &RootKey,
     key: &str,
 ) -> Result<(String, String, IndexFile, usize), String> {
-    let key = normalize_remote(key);
+    let key = normalize_remote(key)?;
     let (parent_key, name) = index::split_remote_key(&key)?;
     let parent_real = resolve_dir_real(plugin, indices, root, &parent_key)?;
     let index = index::load_remote(plugin, &parent_real, root)?;
@@ -119,7 +125,7 @@ pub fn list_remote_cached(
     root: &RootKey,
     key: &str,
 ) -> Result<(Vec<IndexEntry>, String), String> {
-    let key_norm = normalize_remote(key);
+    let key_norm = normalize_remote(key)?;
     let gen = index::index_generation();
     {
         let mut cache = indices.lock().unwrap();
@@ -165,7 +171,7 @@ pub fn find_entry_cached(
     root: &RootKey,
     key: &str,
 ) -> Result<(String, String, IndexFile, usize), String> {
-    let key = normalize_remote(key);
+    let key = normalize_remote(key)?;
     let (parent_key, name) = index::split_remote_key(&key)?;
     let parent_real = resolve_dir_real(plugin, indices, root, &parent_key)?;
     let index = (*index::load_remote_cached(plugin, indices, &parent_real, root)?).clone();
@@ -346,7 +352,9 @@ pub fn display_path(
     root: &RootKey,
     key: &str,
 ) -> String {
-    let key = normalize_remote(key);
+    let Ok(key) = normalize_remote(key) else {
+        return key.to_string();
+    };
     if key == "/" {
         return "/".to_string();
     }
@@ -375,7 +383,7 @@ pub fn display_path(
 }
 
 /// 网盘工作目录：网盘根目录下的明文目录，FSC 只在这个目录里维护索引与加密条目。
-pub const WORK_DIR_NAME: &str = "云上时光";
+pub use fsc_index::WORK_DIR_NAME;
 
 /// 确保网盘根目录下存在明文工作目录「云上时光」，返回其物理路径 `/云上时光`。
 pub fn ensure_work_dir(plugin: &Arc<Plugin>) -> Result<String, String> {
@@ -410,8 +418,8 @@ pub fn resolve_display_path(
     work_dir: &str,
     logical: &str,
 ) -> Result<String, String> {
-    let work_dir = normalize_remote(work_dir);
-    let logical = normalize_remote(logical);
+    let work_dir = normalize_remote(work_dir)?;
+    let logical = normalize_remote(logical)?;
     if logical == "/" {
         return Ok(work_dir);
     }
@@ -483,7 +491,7 @@ pub fn create_dir_remote(
 ) -> Result<String, String> {
     let name = name.trim();
     validate_name(name)?;
-    let parent_key = normalize_remote(parent_key);
+    let parent_key = normalize_remote(parent_key)?;
     let _guard = index::lock_mutations();
     let parent_real = resolve_dir_real(plugin, indices, root, &parent_key)?;
     let mut index_file = index::load_remote(plugin, &parent_real, root)?;
@@ -512,145 +520,16 @@ pub fn create_dir_remote(
     Ok(format!("已新建目录：{name}"))
 }
 
-/// 全账号当前对物理文件分片与物理目录的引用计数（同账号索引级复制会共享同一物理内容）。
-#[derive(Default, Clone)]
-pub struct PhysicalRefs {
-    files: std::collections::HashMap<String, usize>,
-    dirs: std::collections::HashMap<String, usize>,
-}
-
-impl PhysicalRefs {
-    fn dec(map: &mut std::collections::HashMap<String, usize>, key: &str) -> usize {
-        match map.get_mut(key) {
-            Some(v) => {
-                if *v > 0 {
-                    *v -= 1;
-                }
-                *v
-            }
-            None => 0,
-        }
-    }
-    fn dec_file(&mut self, key: &str) -> usize {
-        Self::dec(&mut self.files, key)
-    }
-    fn dec_dir(&mut self, key: &str) -> usize {
-        Self::dec(&mut self.dirs, key)
-    }
-}
-
-/// 扫描工作目录 `/云上时光` 下的全部物理目录与索引，统计每个物理分片/物理目录被多少索引条目引用。
+/// 扫描工作目录 `/云上时光` 下的全部索引，统计每个物理分片/物理目录被多少索引条目引用。
 /// 供删除/清理判断：仅当引用归零时才真正删除物理对象（共享目录/文件不删，保留给其他副本）。
-/// 索引优先复用会话内缓存（最近列过/保存过的目录不再重下 `.fscindex`），目录列表也走插件自身的列表缓存。
+/// 共享实现只沿索引里的目录条目递归（含 `phys_base` 指向别处的移动/复制目录），索引走会话缓存。
 fn collect_physical_refs(
     plugin: &Arc<Plugin>,
     indices: &Arc<Mutex<RemoteCache>>,
     root: &RootKey,
-) -> Result<PhysicalRefs, String> {
-    fn walk(
-        plugin: &Arc<Plugin>,
-        indices: &Arc<Mutex<RemoteCache>>,
-        root: &RootKey,
-        real: &str,
-        refs: &mut PhysicalRefs,
-        visited: &mut std::collections::HashSet<String>,
-        depth: usize,
-    ) {
-        if depth > 64 || !visited.insert(real.to_string()) {
-            return;
-        }
-        if let Ok(index) = index::load_remote_cached(plugin, indices, real, root) {
-            for e in &index.entries {
-                let base = e.physical_base(real);
-                if e.is_dir() {
-                    let child = join(base, &e.phys);
-                    *refs.dirs.entry(child).or_insert(0) += 1;
-                } else {
-                    for p in &e.parts {
-                        *refs.files.entry(join(base, p)).or_insert(0) += 1;
-                    }
-                }
-            }
-        }
-        if let Ok(entries) = plugin.list(real) {
-            for it in entries {
-                if matches!(it.kind, fsc_plugin::EntryKind::Dir) && !it.name.starts_with('.') {
-                    walk(plugin, indices, root, &join(real, &it.name), refs, visited, depth + 1);
-                }
-            }
-        }
-    }
-    let mut refs = PhysicalRefs::default();
-    let mut visited = std::collections::HashSet::new();
-    walk(
-        plugin,
-        indices,
-        root,
-        &join("/", WORK_DIR_NAME),
-        &mut refs,
-        &mut visited,
-        0,
-    );
-    Ok(refs)
-}
-
-/// 清理一个物理目录里“属于它自己索引”的内容，然后删掉目录本身。
-/// 如果物理目录里还剩外部条目引用的文件（同账号移动到别处的条目，物理分片仍留在这里），
-/// 则保留这些文件与目录本身，只移除已经不再需要的 `.fscindex`。
-fn purge_dir(
-    plugin: &Arc<Plugin>,
-    indices: &Arc<Mutex<RemoteCache>>,
-    root: &RootKey,
-    real: &str,
-    depth: usize,
-    refs: &mut PhysicalRefs,
-) -> Result<(), String> {
-    if depth > 64 {
-        return Err("目录层级过深".to_string());
-    }
-    // 该物理目录仍被其他逻辑条目共享引用：不删物理内容与目录索引，只由调用方移除逻辑条目。
-    if refs.dirs.get(real).copied().unwrap_or(0) > 0 {
-        return Ok(());
-    }
-    let index = (*index::load_remote_cached(plugin, indices, real, root)?).clone();
-    let mut first_err: Option<String> = None;
-    for e in &index.entries {
-        if e.is_dir() {
-            let child_real = join(e.physical_base(real), &e.phys);
-            let remaining = refs.dec_dir(&child_real);
-            if remaining == 0 {
-                if let Err(err) = purge_dir(plugin, indices, root, &child_real, depth + 1, refs) {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-            }
-        } else {
-            let base = e.physical_base(real);
-            for part in &e.parts {
-                let key = join(base, part);
-                if refs.dec_file(&key) == 0 {
-                    if let Err(err) = plugin.remove(&key) {
-                        if !index::is_missing_error(&err) && first_err.is_none() {
-                            first_err = Some(format!("{}：{err}", e.name));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Some(err) = first_err {
-        return Err(err);
-    }
-    let _ = plugin.remove(&join(real, index::INDEX_NAME));
-    let _ = plugin.remove(&join(real, index::INDEX_TMP_NAME));
-    let leftovers = plugin
-        .list(real)
-        .map_err(|e| format!("检查物理目录失败：{e}"))?;
-    if leftovers.is_empty() {
-        plugin.remove(real)?;
-    }
-    Ok(())
+) -> HashMap<String, usize> {
+    let mut source = CacheIndexSource { plugin, indices, root };
+    fsc_index::collect_refs(&mut source, &fsc_index::default_work_dir())
 }
 
 /// 删除网盘条目：删物理分片/目录并同步从父目录索引移除。
@@ -678,7 +557,7 @@ pub fn delete_remote(
     };
     let mut refs = match cached_refs {
         Some(refs) => refs,
-        None => collect_physical_refs(plugin, indices, root)?,
+        None => collect_physical_refs(plugin, indices, root),
     };
     // 按父目录逻辑 key 分组（保持首次出现顺序）
     let mut groups: Vec<(String, Vec<String>)> = Vec::new();
@@ -722,24 +601,30 @@ pub fn delete_remote(
                 let result = (|| -> Result<(), String> {
                     if entry.is_dir() {
                         let real = join(&base, &entry.phys);
-                        let remaining = refs.dec_dir(&real);
-                        if remaining == 0 {
-                            purge_dir(plugin, indices, root, &real, 0, &mut refs)?;
+                        if fsc_index::dec_ref(&mut refs, &real) == 0 {
+                            let mut store = CachePhysicalStore { plugin, indices, root };
+                            fsc_index::purge_dir(&mut store, &real, &mut refs, 0)?;
                         }
                     } else {
-                        let mut first = None;
+                        let mut failed_part = None;
                         for part in &entry.parts {
                             let pkey = join(&base, part);
-                            if refs.dec_file(&pkey) == 0 {
+                            if fsc_index::dec_ref(&mut refs, &pkey) == 0 {
                                 if let Err(e) = plugin.remove(&pkey) {
-                                    if first.is_none() && !index::is_missing_error(&e) {
-                                        first = Some(format!("{}：{e}", entry.name));
+                                    if failed_part.is_none() && !index::is_missing_error(&e) {
+                                        failed_part = Some(format!("{}：{e}", entry.name));
                                     }
                                 }
                             }
                         }
-                        if let Some(e) = first {
-                            return Err(e);
+                        // 某个分片删不掉时仍移除条目：否则索引会继续引用已经被删掉的分片。
+                        // 残留的物理分片不再被任何索引引用，之后可由「清理孤儿」回收。
+                        if let Some(e) = failed_part {
+                            if group_first_err.is_none() {
+                                group_first_err = Some(format!(
+                                    "{e}（分片未删除，可稍后用清理孤儿回收）"
+                                ));
+                            }
                         }
                     }
                     Ok(())

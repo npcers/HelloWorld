@@ -207,7 +207,8 @@ impl Webdav {
     }
 
     fn stat_at(&self, path: &str, dir: bool) -> Result<Entry, String> {
-        let props = self.propfind(path, dir, "0", PROPFIND_BODY)?;
+        let path = check_path(path)?;
+        let props = self.propfind(&path, dir, "0", PROPFIND_BODY)?;
         let prop = props
             .into_iter()
             .next()
@@ -216,9 +217,10 @@ impl Webdav {
     }
 
     pub fn list(&self, path: &str) -> Result<Vec<Entry>, String> {
-        let full = self.url(path, true);
+        let path = check_path(path)?;
+        let full = self.url(&path, true);
         let full_path = decode_path(path_of(&full));
-        let props = self.propfind(path, true, "1", PROPFIND_BODY)?;
+        let props = self.propfind(&path, true, "1", PROPFIND_BODY)?;
         let mut entries = Vec::new();
         for prop in &props {
             let href = decode_path(&prop.href);
@@ -227,7 +229,7 @@ impl Webdav {
             // 列表里会包含目录自己，跳过它。
             if name.is_empty()
                 || trimmed == full_path.trim_end_matches('/')
-                || trimmed == normalize(path)
+                || trimmed == path.as_str()
             {
                 continue;
             }
@@ -247,6 +249,8 @@ impl Webdav {
 
     /// 读一段：最多 `length` 字节，读到文件末尾就少给。
     pub fn read_range(&self, path: &str, offset: u64, length: u32) -> Result<Vec<u8>, ReadError> {
+        let path = check_path(path).map_err(ReadError::Other)?;
+        let path = path.as_str();
         with_retry(|| {
             if length == 0 {
                 return Ok(Vec::new());
@@ -294,6 +298,8 @@ impl Webdav {
         path: &str,
         sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
     ) -> Result<(), ReadError> {
+        let path = check_path(path).map_err(ReadError::Other)?;
+        let path = path.as_str();
         let mut sent = false;
         with_retry(|| {
             let (status, mut reader) = self
@@ -327,6 +333,8 @@ impl Webdav {
 
     /// 上传一个本地文件：声明大小后整体 PUT。
     pub fn put_file(&self, path: &str, file: File, size: u64) -> Result<(), String> {
+        let path = check_path(path)?;
+        let path = path.as_str();
         let (status, mut reader) = self.run(
             "PUT",
             &self.url(path, false),
@@ -353,6 +361,8 @@ impl Webdav {
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(u64),
     ) -> Result<(), String> {
+        let path = check_path(path)?;
+        let path = path.as_str();
         let url = self.url(path, false);
         // 上一次失败可能留下了半截文件：从网盘上已有的长度接着传。
         let mut offset = self.remote_size(path).min(size);
@@ -466,6 +476,8 @@ impl Webdav {
     /// 改写文件里的一段（长度不变）：带 `Content-Range` 的 PUT，写完再读回来核对。
     /// 网盘收下请求却没按区间写时返回错误，调用方据此退回整文件重传。
     pub fn write_range(&self, path: &str, offset: u64, data: &[u8]) -> Result<(), String> {
+        let path = check_path(path)?;
+        let path = path.as_str();
         let total = self.stat(path)?.size;
         if offset + data.len() as u64 > total {
             return Err("改写的区间超出了文件范围".to_string());
@@ -495,6 +507,8 @@ impl Webdav {
     }
 
     pub fn mkdir(&self, path: &str) -> Result<(), String> {
+        let path = check_path(path)?;
+        let path = path.as_str();
         let (status, mut reader) = self.run("MKCOL", &self.url(path, true), &[], Body::None)?;
         drain(&mut *reader);
         if (200..300).contains(&status) {
@@ -523,6 +537,8 @@ impl Webdav {
     }
 
     pub fn remove(&self, path: &str) -> Result<(), String> {
+        let path = check_path(path)?;
+        let path = path.as_str();
         let (status, mut reader) = self.run_strict(|dir| {
             self.run_with(
                 &self.strict,
@@ -541,6 +557,10 @@ impl Webdav {
     }
 
     pub fn rename(&self, from: &str, to: &str) -> Result<(), String> {
+        let from = check_path(from)?;
+        let from = from.as_str();
+        let to = check_path(to)?;
+        let to = to.as_str();
         let (status, mut reader) = self.run_strict(|dir| {
             let destination = self.url(to, dir);
             self.run_with(
@@ -631,6 +651,25 @@ fn status_error(code: u16) -> String {
     }
 }
 
+/// 校验并规范化路径：拒绝 `..` 路径段（防穿越），忽略 `.` 段，去重斜杠（根目录保留为 `/`）。
+pub fn check_path(path: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(path.len() + 1);
+    for segment in path.split('/').filter(|s| !s.is_empty()) {
+        if segment == ".." {
+            return Err("路径不能包含 ..".to_string());
+        }
+        if segment == "." {
+            continue;
+        }
+        out.push('/');
+        out.push_str(segment);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    Ok(out)
+}
+
 /// 绝对路径、去重斜杠、去掉结尾斜杠（根目录保留为 `/`）。
 pub fn normalize(path: &str) -> String {
     let mut out = String::with_capacity(path.len() + 1);
@@ -682,6 +721,10 @@ mod tests {
         assert_eq!(normalize("/"), "/");
         assert_eq!(normalize("a//b/"), "/a/b");
         assert_eq!(normalize("/a/b/c"), "/a/b/c");
+        assert_eq!(check_path("/a/./b/").unwrap(), "/a/b");
+        assert_eq!(check_path("").unwrap(), "/");
+        assert!(check_path("/a/../b").is_err());
+        assert!(check_path("..").is_err());
     }
 
     #[test]

@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use crate::index::{self, IndexFile};
 use crate::remote;
 
-const TOTALS_NAME: &str = ".fsctotals";
+use fsc_index::TOTALS_NAME;
+
 const TOTALS_TMP_NAME: &str = ".fsctotals.new";
 const TOTALS_AAD: &[u8] = b"fsc-totals-v1";
 const TOTALS_VERSION: u32 = 1;
@@ -231,7 +232,7 @@ pub fn register(plugin: &Arc<Plugin>, root: fsc_core::RootKey, work_dir: &str) -
     let state = Arc::new(Mutex::new(TotalsState {
         plugin: plugin.clone(),
         root,
-        work_dir: remote::normalize_remote(work_dir),
+        work_dir: remote::normalize_remote(work_dir).unwrap_or_else(|_| work_dir.trim().to_string()),
         tree: None,
         dirty: false,
         rev: 0,
@@ -298,7 +299,7 @@ pub fn rebuild_from_indexes(
     root: &fsc_core::RootKey,
     work_dir: &str,
 ) -> Result<TotalsTree, String> {
-    let work_dir = remote::normalize_remote(work_dir);
+    let work_dir = remote::normalize_remote(work_dir)?;
     let mut tree = TotalsTree::new(&work_dir);
     let mut visited: HashSet<String> = HashSet::new();
     let mut stack: Vec<(String, usize)> = vec![(work_dir.clone(), 0)];

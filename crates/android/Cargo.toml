@@ -15,6 +15,8 @@ fsc-core = { path = "../core" }
 fsc-browse = { path = "../browse" }
 fsc-plugin = { path = "../plugin" }
 fsc-space = { path = "../space" }
+fsc-settings = { path = "../settings" }
+fsc-auth = { path = "../auth" }
 jni = "0.21"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -25,6 +27,7 @@ fsc-tianyi = { path = "../tianyi", default-features = false, features = ["tls-ru
 fsc-lanzou = { path = "../lanzou", default-features = false, features = ["tls-rustls"] }
 fsc-quark = { path = "../quark", default-features = false, features = ["tls-rustls"] }
 fsc-baidu = { path = "../baidu", default-features = false, features = ["tls-rustls"] }
+fsc-aliyun = { path = "../aliyun", default-features = false, features = ["tls-rustls"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 fsc-webdav = { path = "../webdav" }
@@ -32,6 +35,7 @@ fsc-tianyi = { path = "../tianyi", default-features = false, features = ["tls-na
 fsc-lanzou = { path = "../lanzou", default-features = false, features = ["tls-native"] }
 fsc-quark = { path = "../quark", default-features = false, features = ["tls-native"] }
 fsc-baidu = { path = "../baidu", default-features = false, features = ["tls-native"] }
+fsc-aliyun = { path = "../aliyun", default-features = false, features = ["tls-native"] }
 
 [dev-dependencies]
 base64 = "0.22"

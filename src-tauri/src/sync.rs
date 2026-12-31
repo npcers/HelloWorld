@@ -1930,12 +1930,22 @@ impl SyncManager {
         self.snapshot()
     }
 
+    /// 是否有镜像任务正在运行（含排队启动中的）。
+    pub fn is_running(&self) -> bool {
+        let g = self.inner.lock().unwrap();
+        g.global_running || g.rt.values().any(|r| r.running)
+    }
+
     fn tick(self: &Arc<Self>) {
         let now = now_secs();
         let mut to_launch: Option<String> = None;
         let mut changed = false;
         {
             let mut g = self.inner.lock().unwrap();
+            // 维护操作（清理孤儿）期间不启动新任务，避免误删在途上传的分片。
+            if self.app.state::<AppState>().maintenance.load(Ordering::SeqCst) {
+                return;
+            }
             if g.global_running {
                 return;
             }
@@ -1997,6 +2007,9 @@ impl SyncManager {
         let Some(task) = g.tasks.iter().find(|t| t.id == id).cloned() else {
             return Err("任务不存在".to_string());
         };
+        if self.app.state::<AppState>().maintenance.load(Ordering::SeqCst) {
+            return Err("正在执行维护操作（清理孤儿），请稍后再试".to_string());
+        }
         if g.global_running {
             return Err("已有镜像任务正在运行，请稍候".to_string());
         }

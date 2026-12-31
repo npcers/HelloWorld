@@ -178,7 +178,7 @@ pub fn browse(state: State<'_, AppState>, dir: Option<String>) -> Result<BrowseR
         let mut current = state.settings.lock().unwrap();
         if current.last_dir.as_deref() != Some(dir_text.as_str()) {
             current.last_dir = Some(dir_text.clone());
-            let _ = current.save();
+            let _ = settings::save(&current);
         }
     }
     Ok(BrowseResult {
@@ -284,7 +284,7 @@ pub fn settings_set(state: State<'_, AppState>, settings: Settings) -> Result<Se
         .relay_dir
         .map(|dir| dir.trim().to_string())
         .filter(|dir| !dir.is_empty());
-    next.save()?;
+    settings::save(&next)?;
     state.queue.set_parallel(next.parallel.unwrap_or(settings::DEFAULT_PARALLEL));
     *state.settings.lock().unwrap() = next.clone();
     Ok(next)
@@ -1329,7 +1329,7 @@ pub fn remote_list(
         let _ = plugin.refresh();
     }
     let path = match path {
-        Some(p) if !p.trim().is_empty() => remote::normalize_remote(&p),
+        Some(p) if !p.trim().is_empty() => remote::normalize_remote(&p)?,
         _ => work_dir.clone(),
     };
     let path = if path == "/" { work_dir.clone() } else { path };
@@ -1524,7 +1524,7 @@ pub fn clipboard_paste(
 
     if dest_remote {
         let (dest_plugin, dest_indices, work_dir, dest_url) = active_remote_parts(&state)?;
-        let dest_key = match remote::normalize_remote(&dest_dir) {
+        let dest_key = match remote::normalize_remote(&dest_dir)? {
             d if d == "/" => work_dir.clone(),
             d => d,
         };
@@ -1667,7 +1667,7 @@ pub fn transfer_encrypt_remote(
     let dest = Destination::Remote {
         plugin,
         url,
-        dir: remote::normalize_remote(&dir),
+        dir: remote::normalize_remote(&dir)?,
         indices,
     };
     state.queue.push_encrypt(

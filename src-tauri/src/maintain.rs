@@ -2,44 +2,19 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use fsc_core::{ReadAt, RootKey};
 use fsc_plugin::{EntryKind, Plugin};
-use serde::Serialize;
 use tauri::State;
 
 use crate::file::FileLoc;
 use crate::index::{self, RemoteCache};
 use crate::state::AppState;
 
-#[derive(Serialize, Clone)]
-pub struct BrokenItem {
-    pub path: String,
-    pub name: String,
-    pub reason: String,
-}
-
-#[derive(Serialize, Clone)]
-pub struct IndexCandidate {
-    pub path: String,
-    pub name: String,
-    pub entries: usize,
-}
-
-#[derive(Serialize, Clone, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct MaintainReport {
-    pub scope: String,
-    pub dirs: usize,
-    pub files: usize,
-    pub parts: usize,
-    pub broken: Vec<BrokenItem>,
-    pub orphans: Vec<String>,
-    /// 目录根下名字含 `fscindex`、且能用根密钥解密出非空条目的文件（如服务端冲突改名产生的
-    /// `(20261229135514).fscindex`），可作为恢复正式 `.fscindex` 的候选。
-    pub index_candidates: Vec<IndexCandidate>,
-}
+// 报告结构复用共享 crate 的定义（与安卓端 `fsc-space::maintain` 同一套字段与序列化格式）。
+pub use fsc_space::{BrokenItem, IndexCandidate, MaintainReport};
 
 fn is_index_like(name: &str) -> bool {
     name != index::INDEX_NAME && name.to_ascii_lowercase().contains("fscindex")
@@ -319,13 +294,41 @@ pub fn maintain_scan(state: State<'_, AppState>, dir: String, remote: bool) -> R
     }
 }
 
+/// 清理孤儿期间的互斥闸门：阻止传输队列/镜像同步启动新任务，退出时恢复并唤醒排队任务。
+struct MaintenanceGuard<'a> {
+    state: &'a AppState,
+}
+
+impl Drop for MaintenanceGuard<'_> {
+    fn drop(&mut self) {
+        self.state.maintenance.store(false, Ordering::SeqCst);
+        self.state.queue.kick();
+    }
+}
+
+/// 进入维护模式：置位全局标志后确认没有正在运行的传输/同步任务。
+/// 置位与检查的先后顺序保证「检查期间新任务无法启动，已在运行的任务必然被看到」。
+fn begin_maintenance(state: &AppState) -> Result<MaintenanceGuard<'_>, String> {
+    if state.maintenance.swap(true, Ordering::SeqCst) {
+        return Err("已有维护操作正在进行，请稍候".to_string());
+    }
+    let guard = MaintenanceGuard { state };
+    state.queue.assert_idle()?;
+    if state.sync.is_running() {
+        return Err("有镜像同步任务正在运行，请等待完成或取消后再清理孤儿文件".to_string());
+    }
+    Ok(guard)
+}
+
 /// 重新扫描并删除所有孤儿物理文件（只删第二次扫描仍然判定为孤儿的文件；不触碰索引与任何被引用分片）。
+/// 清理期间阻止新的传输/同步任务启动，已有任务在运行时拒绝执行（在途上传的分片尚未写入索引）。
 #[tauri::command(async)]
 pub fn maintain_clean_orphans(state: State<'_, AppState>, dir: String, remote: bool) -> Result<String, String> {
     let dir = dir.trim();
     if dir.is_empty() {
         return Err("请先选择要清理的目录".to_string());
     }
+    let _maintenance = begin_maintenance(&state)?;
     if remote {
         let (reps, scan) = scan_remote_scope(&state, dir)?;
         let mut removed = 0usize;

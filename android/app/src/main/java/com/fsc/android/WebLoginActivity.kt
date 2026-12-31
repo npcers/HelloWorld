@@ -3,15 +3,22 @@ package com.fsc.android
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.Gravity
+import android.view.View
 import android.webkit.CookieManager
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import org.json.JSONArray
 import org.json.JSONObject
@@ -21,14 +28,18 @@ import org.json.JSONObject
  * - 桌面 Chrome UA + 宽视口：避免夸克/天翼等移动 UA 被重定向到下载页或「页面不存在」；
  * - 支持 init_script / cookies_in / success_url_prefix / cancel_url_prefix /
  *   success_cookie_names / extract_cookies / success_on_cookie_change；
- * - Cookie 采集覆盖多个常见子域（accounts./pc./pan./cloud./m./open. 等），登录成功后立即回传并关闭。
+ * - Cookie 采集覆盖多个常见子域（accounts./pc./pan./cloud./m./open. 等），登录成功后立即回传并关闭；
+ * - 顶部显示当前 URL 与「取消」按钮；加载失败显示错误页可点击重试；非 http(s) 链接（intent:// 等）交给系统应用打开。
  */
 class WebLoginActivity : AppCompatActivity() {
     private lateinit var web: WebView
+    private lateinit var urlView: TextView
+    private lateinit var errorView: TextView
     private var request: JSONObject? = null
     private var done = false
     private var startedAt = 0L
     private var baseline: Map<String, String>? = null
+    private var lastUrl = ""
     private val handler = Handler(Looper.getMainLooper())
     private val poll = object : Runnable {
         override fun run() {
@@ -50,17 +61,64 @@ class WebLoginActivity : AppCompatActivity() {
         request = req
         startedAt = SystemClock.elapsedRealtime()
         web = WebView(this)
-        setContentView(web)
         val settings = web.settings
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
         settings.javaScriptCanOpenWindowsAutomatically = true
         settings.loadWithOverviewMode = true
         settings.useWideViewPort = true
+        // 登录页不需要访问本地文件/ContentProvider，收窄攻击面。
+        settings.allowFileAccess = false
+        settings.allowContentAccess = false
+        @Suppress("DEPRECATION")
+        settings.allowFileAccessFromFileURLs = false
+        @Suppress("DEPRECATION")
+        settings.allowUniversalAccessFromFileURLs = false
         // 桌面 UA：夸克/天翼的网页登录页在移动 UA 下会跳下载页或报页面不存在。
         settings.userAgentString = DESKTOP_UA
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
+
+        val root = FrameLayout(this)
+        root.addView(web, FrameLayout.LayoutParams(-1, -1))
+
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#CC0B0E1C"))
+            setPadding(24, 28, 16, 12)
+        }
+        urlView = TextView(this).apply {
+            setTextColor(Color.parseColor("#97A3C2"))
+            textSize = 11f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+        }
+        val cancelBtn = TextView(this).apply {
+            text = "取消"
+            setTextColor(Color.parseColor("#FF2BD6"))
+            textSize = 13f
+            setPadding(28, 12, 12, 12)
+            setOnClickListener { finishOutcome(true, web.url ?: lastUrl) }
+        }
+        top.addView(urlView, LinearLayout.LayoutParams(0, -2, 1f))
+        top.addView(cancelBtn)
+        root.addView(top, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+
+        errorView = TextView(this).apply {
+            setTextColor(Color.parseColor("#FF2BD6"))
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#E606070D"))
+            setPadding(48, 48, 48, 48)
+            visibility = View.GONE
+            setOnClickListener {
+                visibility = View.GONE
+                if (lastUrl.isNotEmpty()) web.loadUrl(lastUrl)
+            }
+        }
+        root.addView(errorView, FrameLayout.LayoutParams(-1, -1))
+        setContentView(root)
 
         val cookiesIn = req.optJSONArray("cookies_in") ?: JSONArray()
         for (i in 0 until cookiesIn.length()) {
@@ -87,13 +145,27 @@ class WebLoginActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                lastUrl = url ?: lastUrl
+                urlView.text = if (lastUrl.isEmpty()) "正在加载…" else "加载中：$lastUrl"
+                errorView.visibility = View.GONE
                 if (view != null && initScript.isNotEmpty()) view.evaluateJavascript(initScript, null)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                lastUrl = url ?: lastUrl
+                urlView.text = lastUrl
                 if (view != null && initScript.isNotEmpty()) view.evaluateJavascript(initScript, null)
+                // 页面加载完成时采样 Cookie 基线（而非固定 2.2s），再开始监听滑块/验证带来的 Cookie 变化。
+                if (baseline == null) baseline = mergedCookies()
                 checkSuccess()
+            }
+
+            override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+                super.onReceivedError(view, request, error)
+                if (request?.isForMainFrame != true) return
+                errorView.text = "页面加载失败：${error?.description ?: "网络错误"}\n点击此处重试"
+                errorView.visibility = View.VISIBLE
             }
 
             private fun intercept(url: String): Boolean {
@@ -103,6 +175,11 @@ class WebLoginActivity : AppCompatActivity() {
                 }
                 if (successPrefix.isNotEmpty() && url.startsWith(successPrefix)) {
                     finishOutcome(cancelled = false, url = url)
+                    return true
+                }
+                val scheme = runCatching { Uri.parse(url).scheme?.lowercase() }.getOrNull() ?: ""
+                if (scheme.isNotEmpty() && scheme != "http" && scheme != "https" && scheme != "about" && scheme != "javascript") {
+                    openExternal(url)
                     return true
                 }
                 return false
@@ -116,6 +193,52 @@ class WebLoginActivity : AppCompatActivity() {
             return
         }
         handler.postDelayed(poll, 650)
+    }
+
+    /** APP 内授权深链（fsc://auth?url=...）：命中成功/取消前缀则结束登录，否则当作 http(s) 地址继续加载。 */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val raw = intent.dataString ?: return
+        val req = request ?: return
+        val parsed = Uri.parse(raw)
+        val target = parsed.getQueryParameter("url") ?: raw
+        val successPrefix = req.optString("success_url_prefix")
+        val cancelPrefix = req.optString("cancel_url_prefix")
+        if (cancelPrefix.isNotEmpty() && target.startsWith(cancelPrefix)) {
+            finishOutcome(cancelled = true, url = target)
+            return
+        }
+        if (successPrefix.isNotEmpty() && target.startsWith(successPrefix)) {
+            finishOutcome(cancelled = false, url = target)
+            return
+        }
+        if (target.startsWith("http://") || target.startsWith("https://")) {
+            web.loadUrl(target)
+        }
+    }
+
+    /** 非 http(s) 链接（intent://、alipays://、weixin:// 等）交给系统应用；失败时回退浏览器地址。 */
+    private fun openExternal(url: String) {
+        runCatching {
+            val intent = if (url.startsWith("intent://")) {
+                Intent.parseUri(url, Intent.URI_INTENT_SCHEME).apply {
+                    val fallback = getStringExtra("browser_fallback_url")
+                    if (fallback != null) putExtra("fsc_fallback", fallback)
+                }
+            } else {
+                Intent(Intent.ACTION_VIEW, Uri.parse(url))
+            }
+            startActivity(intent)
+        }.onFailure {
+            runCatching {
+                if (url.startsWith("intent://")) {
+                    val fallback = Intent.parseUri(url, Intent.URI_INTENT_SCHEME)
+                        .getStringExtra("browser_fallback_url")
+                    if (!fallback.isNullOrEmpty()) startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(fallback)))
+                }
+            }
+        }
     }
 
     private fun cookieMap(url: String): Map<String, String> {
@@ -194,17 +317,16 @@ class WebLoginActivity : AppCompatActivity() {
             }
         }
 
-        // ② 滑块/人机验证：与开窗后基线相比出现新增或值变化的 Cookie 即通过（桌面端同款 2.2s 基线）
+        // ② 滑块/人机验证：与页面加载完成后的基线相比出现新增或值变化的 Cookie 即通过。
         if (req.optBoolean("success_on_cookie_change")) {
-            if (SystemClock.elapsedRealtime() - startedAt >= 2200L) {
-                val now = mergedCookies()
-                val base = baseline
-                if (base == null) {
-                    baseline = now
-                } else {
-                    val changed = now.any { (k, v) -> base[k] != v }
-                    if (changed) finishOutcome(cancelled = false, url = url)
-                }
+            val now = mergedCookies()
+            val base = baseline
+            if (base == null) {
+                // 页面长时间未触发 onPageFinished 时的兜底基线。
+                if (SystemClock.elapsedRealtime() - startedAt >= 2200L) baseline = now
+            } else {
+                val changed = now.any { (k, v) -> base[k] != v }
+                if (changed) finishOutcome(cancelled = false, url = url)
             }
         }
     }

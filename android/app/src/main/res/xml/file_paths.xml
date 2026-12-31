@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- 低版本导出的明文落在应用专属外部下载目录，仅共享该目录给 FileProvider。 -->
+    <external-files-path name="exports" path="Download/" />
+</paths>

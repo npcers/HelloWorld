@@ -189,22 +189,9 @@ pub fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// 校验新名字（改名、新建目录共用）。
+/// 校验新名字（改名、新建目录共用；规则与安卓端共享同一实现）。
 pub fn validate_name(name: &str) -> Result<(), String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("名字不能为空".to_string());
-    }
-    if name.chars().count() > 255 {
-        return Err("名字太长".to_string());
-    }
-    if name == "." || name == ".." {
-        return Err("名字不能是 . 或 ..".to_string());
-    }
-    if name.contains(['/', '\\', '\0']) {
-        return Err("名字不能包含 / 或 \\".to_string());
-    }
-    Ok(())
+    fsc_index::validate_name(name, "名字")
 }
 
 /// 重命名：只改父目录 `.fscindex` 里该条目的原名，完全不碰密文文件内容（任意大小都是瞬间完成）。
@@ -561,12 +548,41 @@ pub fn open_with_system_local(key: &Path, name: &str, root: &RootKey) -> Result<
 
 #[cfg(windows)]
 pub(crate) fn spawn_open(path: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut cmd = std::process::Command::new("cmd");
-    cmd.args(["/C", "start", "", &path.to_string_lossy()]);
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.spawn().map(|_| ()).map_err(|e| format!("启动系统程序失败：{e}"))
+    use std::os::windows::ffi::OsStrExt;
+    // 直接调 ShellExecuteW，不经过 cmd 解析：URL 里的 & 等元字符不会被当成命令分隔符。
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut core::ffi::c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> *mut core::ffi::c_void;
+    }
+    const SW_SHOWNORMAL: i32 = 1;
+    fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+    let operation = wide(std::ffi::OsStr::new("open"));
+    let target = wide(path.as_os_str());
+    // 返回值大于 32 表示成功。
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if result > 32 {
+        Ok(())
+    } else {
+        Err(format!("启动系统程序失败（错误码 {result}）"))
+    }
 }
 
 #[cfg(not(windows))]

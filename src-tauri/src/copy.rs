@@ -206,7 +206,7 @@ pub fn move_remote_items(
     items: &[RelayItem],
     dest_key: &str,
 ) -> Result<String, String> {
-    let dest_key = remote::normalize_remote(dest_key);
+    let dest_key = remote::normalize_remote(dest_key)?;
     let _guard = index::lock_mutations();
     let dest_real = remote::resolve_dir_real(plugin, indices, root, &dest_key)?;
     let mut dest_index = index::load_remote(plugin, &dest_real, root)?;
@@ -282,7 +282,7 @@ pub fn copy_remote_items(
     items: &[RelayItem],
     dest_key: &str,
 ) -> Result<String, String> {
-    let dest_key = remote::normalize_remote(dest_key);
+    let dest_key = remote::normalize_remote(dest_key)?;
     let _guard = index::lock_mutations();
     let dest_real = remote::resolve_dir_real(plugin, indices, root, &dest_key)?;
     let mut dest_index = index::load_remote(plugin, &dest_real, root)?;

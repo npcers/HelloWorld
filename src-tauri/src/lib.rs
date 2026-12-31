@@ -25,7 +25,6 @@ use std::sync::Mutex;
 use tauri::http::{Request, Response};
 use tauri::{AppHandle, Manager};
 
-use crate::settings::Settings;
 use crate::state::AppState;
 use crate::thumbnail::{ThumbMode, ThumbStore};
 use crate::transfer::Queue;
@@ -111,7 +110,7 @@ pub fn run() {
         .setup(|app| {
             boot_log("setup enter");
             let root = commands::load_root_key();
-            let settings = Settings::load();
+            let settings = settings::load();
             let parallel = settings
                 .parallel
                 .unwrap_or(settings::DEFAULT_PARALLEL)
@@ -132,6 +131,7 @@ pub fn run() {
                 plugin_hellos: Mutex::new(std::collections::HashMap::new()),
                 auth_sessions: Mutex::new(std::collections::HashMap::new()),
                 sync,
+                maintenance: std::sync::atomic::AtomicBool::new(false),
             });
             commands::migrate_legacy_token_files();
             ops::cleanup_open_temps();

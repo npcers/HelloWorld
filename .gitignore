@@ -1,17 +1,23 @@
-# Rust / Cargo
-target/
-**/target/
+# 依赖与构建产物（可由源码重建）
+/target/
+/bin/
+/backup/
+/web/node_modules/
+/web/dist/
+/android/.gradle/
+/android/.kotlin/
+/android/app/build/
+/android/app/src/main/jniLibs/
+*.tmp
+*.log
 
-# Android / Gradle
-android/.gradle/
-android/app/build/
-android/build/
-android/app/src/main/jniLibs/
-android/local.properties
+# 本地脚本与密钥（不进版本库；builtin-key.txt 缺失时 core/build.rs 会报错）
+/*.bat
+/builtin-key.txt
+/release.token
 
-# IDE / OS
-.idea/
-.vscode/
+# 工具与 IDE
+/.workbuddy/
+/.idea/
 *.iml
-.DS_Store
-Thumbs.db
+.vscode/

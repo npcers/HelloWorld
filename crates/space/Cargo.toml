@@ -10,5 +10,6 @@ path = "src/lib.rs"
 
 [dependencies]
 fsc-core = { path = "../core" }
-fsc-browse = { path = "../browse" }
+fsc-index = { path = "../index" }
 fsc-plugin = { path = "../plugin" }
+serde = { version = "1", features = ["derive"] }

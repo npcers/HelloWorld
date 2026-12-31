@@ -824,6 +824,14 @@ fn pump_jobs(inner: &Arc<Mutex<QueueInner>>, app: &AppHandle) {
     let mut starts = Vec::new();
     {
         let mut g = inner.lock().unwrap();
+        // 维护操作（清理孤儿）期间不启动新任务：在途上传的分片尚未写入索引，会被误判为孤儿。
+        if app
+            .state::<AppState>()
+            .maintenance
+            .load(Ordering::SeqCst)
+        {
+            return;
+        }
         // 恢复的远端任务：对应网盘空间已连上时把持久化参数解析成可运行任务；没连上的继续排队等连接。
         for job in g.jobs.iter_mut() {
             if job.state != JobState::Queued {
@@ -1040,6 +1048,16 @@ impl Queue {
     /// 重新尝试启动排队任务（会话恢复 / 新网盘空间连接后调用，让等待该空间的恢复任务续跑）。
     pub fn kick(&self) {
         pump_jobs(&self.inner, &self.app);
+    }
+
+    /// 维护模式下确认当前没有正在运行的传输任务（调用方需先置位 `AppState.maintenance`，
+    /// 这样检查期间新任务也不会被启动）。
+    pub fn assert_idle(&self) -> Result<(), String> {
+        let g = self.inner.lock().unwrap();
+        if g.jobs.iter().any(|job| job.state == JobState::Running) {
+            return Err("有传输任务正在进行，请等待完成或取消后再清理孤儿文件".to_string());
+        }
+        Ok(())
     }
 
     /// 会话恢复结束后调用：仍解析不到远端连接（对应网盘空间没连上）的恢复任务标记为失败，
@@ -1905,7 +1923,7 @@ fn expand_remote_dir(
     if depth > MAX_DEPTH {
         return Err("目录层级过深".to_string());
     }
-    let logical = crate::remote::normalize_remote(dir_key);
+    let logical = crate::remote::normalize_remote(dir_key)?;
     let real = crate::remote::resolve_dir_real(plugin, cache, root, &logical)?;
     let idx = index::load_remote_forced(plugin, cache, &real, root)?;
     for e in idx.entries {
